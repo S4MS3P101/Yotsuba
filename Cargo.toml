@@ -1,0 +1,11 @@
+[package]
+name = "yotsuba-webm-converter"
+version = "0.1.0"
+edition = "2024"
+description = "A sleek GTK WebM & MP4 converter with two-pass encoding, live trimming, and cropping"
+
+[dependencies]
+gtk4 = { version = "0.9", package = "gtk4", features = ["v4_12"] }
+libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
+gio = "0.20"
+glib = "0.20"
