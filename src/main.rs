@@ -1,28 +1,30 @@
+mod assets;
 mod encoder;
+mod mpv_ffi;
+mod mpv_player;
+mod ui;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use adw::prelude::*;
 use gtk4 as gtk;
-use gtk4::cairo;
 use gtk4::gdk;
 use libadwaita as adw;
 
+use assets::{APP_ID, YOTSUBA_ICON_BYTES, install_custom_icons, load_css};
 use encoder::{
-    calculate_bitrates, extract_frame_jpeg, probe_media, run_encode, stream_preview_frames,
     CropRect, EncodeOptions, EncodeProgress, MaxResolution, MediaInfo, OutputCodec,
+    calculate_bitrates, probe_media, run_encode,
 };
-
-const APP_ID: &str = "io.github.yotsuba.Converter";
-const YOTSUBA_ICON_BYTES: &[u8] = include_bytes!("../assets/yotsuba-icon.png");
+use mpv_player::MpvGlPlayer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DragMode {
+pub(crate) enum DragMode {
     None,
     Move,
     TopLeft,
@@ -32,14 +34,9 @@ enum DragMode {
     NewRect,
 }
 
-struct CropState {
-    enabled: bool,
-    norm: (f64, f64, f64, f64),
-    drag_mode: DragMode,
-    drag_start_img: (f64, f64),
-    drag_orig_norm: (f64, f64, f64, f64),
-    surface: Option<cairo::ImageSurface>,
-    frame_size: (i32, i32),
+pub(crate) struct CropState {
+    pub(crate) enabled: bool,
+    pub(crate) norm: (f64, f64, f64, f64),
 }
 
 impl Default for CropState {
@@ -47,29 +44,25 @@ impl Default for CropState {
         Self {
             enabled: false,
             norm: (0.0, 0.0, 1.0, 1.0),
-            drag_mode: DragMode::None,
-            drag_start_img: (0.0, 0.0),
-            drag_orig_norm: (0.0, 0.0, 1.0, 1.0),
-            surface: None,
-            frame_size: (0, 0),
         }
     }
 }
 
-struct AppState {
-    input_path: Option<PathBuf>,
-    output_path: Option<PathBuf>,
-    last_output_path: Option<PathBuf>,
-    media_info: Option<MediaInfo>,
-    is_encoding: bool,
-    cancel_flag: Option<Arc<AtomicBool>>,
-    crop: CropState,
-    preview_time: f64,
-    suppress_trim_sync: bool,
-    frame_in_flight: bool,
-    pending_preview_ts: Option<f64>,
-    is_playing_preview: bool,
-    preview_stop_flag: Option<Arc<AtomicBool>>,
+pub(crate) struct AppState {
+    pub(crate) input_path: Option<PathBuf>,
+    pub(crate) output_path: Option<PathBuf>,
+    pub(crate) last_output_path: Option<PathBuf>,
+    pub(crate) media_info: Option<MediaInfo>,
+    pub(crate) is_encoding: bool,
+    pub(crate) cancel_flag: Option<Arc<AtomicBool>>,
+    pub(crate) crop: CropState,
+    pub(crate) preview_time: f64,
+    pub(crate) suppress_trim_sync: bool,
+    pub(crate) is_playing_preview: bool,
+    pub(crate) frame_step_pending: bool,
+    pub(crate) mpv_gl: Option<MpvGlPlayer>,
+    pub(crate) encode_log: String,
+    pub(crate) log_buffer: Option<gtk::TextBuffer>,
 }
 
 impl Default for AppState {
@@ -84,10 +77,11 @@ impl Default for AppState {
             crop: CropState::default(),
             preview_time: 0.0,
             suppress_trim_sync: false,
-            frame_in_flight: false,
-            pending_preview_ts: None,
             is_playing_preview: false,
-            preview_stop_flag: None,
+            frame_step_pending: false,
+            mpv_gl: None,
+            encode_log: String::new(),
+            log_buffer: None,
         }
     }
 }
@@ -102,126 +96,132 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
-fn install_custom_icons() {
-    let base = std::env::temp_dir().join("yotsuba_webm_converter_icons");
-    let actions_dir = base.join("hicolor/scalable/actions");
-    let apps_dir = base.join("hicolor/256x256/apps");
-    let _ = std::fs::create_dir_all(&actions_dir);
-    let _ = std::fs::create_dir_all(&apps_dir);
-
-    let icons: &[(&str, &str)] = &[
-        (
-            "crop-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M17 15h2V7c0-1.1-.9-2-2-2H9v2h8v8zM7 17V1H5v4H1v2h4v10c0 1.1.9 2 2 2h10v4h2v-4h4v-2H7z"/></svg>"##,
-        ),
-        (
-            "mediainfo-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/><circle fill="#2e3436" cx="12" cy="8" r="1.15"/><rect fill="#2e3436" x="11" y="10.8" width="2" height="6.2" rx="1"/></svg>"##,
-        ),
-        (
-            "ms-play-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M8 5v14l11-7z"/></svg>"##,
-        ),
-        (
-            "ms-pause-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>"##,
-        ),
-        (
-            "ms-skip-prev-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>"##,
-        ),
-        (
-            "ms-skip-next-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>"##,
-        ),
-        (
-            "ms-prev-frame-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>"##,
-        ),
-        (
-            "ms-next-frame-symbolic.svg",
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="#2e3436" d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>"##,
-        ),
-    ];
-    for (name, svg) in icons {
-        let _ = std::fs::write(actions_dir.join(name), svg);
-    }
-    let _ = std::fs::write(apps_dir.join(format!("{APP_ID}.png")), YOTSUBA_ICON_BYTES);
-
-    if let Some(display) = gdk::Display::default() {
-        let theme = gtk::IconTheme::for_display(&display);
-        theme.add_search_path(&base);
-    }
-    gtk::Window::set_default_icon_name(APP_ID);
+fn launch_file(window: &adw::ApplicationWindow, path: &Path) {
+    let file = gio::File::for_path(path);
+    let launcher = gtk::FileLauncher::new(Some(&file));
+    launcher.launch(Some(window), gio::Cancellable::NONE, |_| {});
 }
 
-fn load_css() {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(
-        "
-        .preview-frame {
-            border-radius: 12px;
-            background-color: alpha(#000000, 0.90);
+fn connect_jump_to_trim(
+    btn: &gtk::Button,
+    state: &Rc<RefCell<AppState>>,
+    play_trim_btn: &gtk::Button,
+    scrub_adj: &gtk::Adjustment,
+    trim_row: &adw::SpinRow,
+) {
+    let state = state.clone();
+    let play_trim_btn = play_trim_btn.clone();
+    let scrub_adj = scrub_adj.clone();
+    let trim_row = trim_row.clone();
+    btn.connect_clicked(move |_| {
+        stop_preview_playback(&state, &play_trim_btn);
+        scrub_adj.set_value(trim_row.value());
+    });
+}
+
+fn connect_frame_step(
+    btn: &gtk::Button,
+    forward: bool,
+    state: &Rc<RefCell<AppState>>,
+    play_trim_btn: &gtk::Button,
+    step_by: Rc<dyn Fn(f64)>,
+) {
+    let state = state.clone();
+    let play_trim_btn = play_trim_btn.clone();
+    btn.connect_clicked(move |_| {
+        stop_preview_playback(&state, &play_trim_btn);
+        let used_mpv = {
+            let mut st = state.borrow_mut();
+            if st.mpv_gl.as_ref().is_some_and(|m| m.is_ready()) {
+                st.frame_step_pending = true;
+                if let Some(ref mpv) = st.mpv_gl {
+                    mpv.frame_step(forward);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !used_mpv {
+            let fps = state
+                .borrow()
+                .media_info
+                .as_ref()
+                .map(|m| m.fps)
+                .unwrap_or(30.0);
+            let dir = if forward { 1.0 } else { -1.0 };
+            step_by(dir / fps);
         }
-        .player-card {
-            background-color: alpha(@window_fg_color, 0.06);
-            border-radius: 14px;
-            padding: 10px 14px 8px 14px;
-        }
-        .media-bar button {
-            min-width: 34px;
-            min-height: 34px;
-            border-radius: 9999px;
-            padding: 4px;
-            transition: background-color 150ms ease;
-        }
-        .media-bar button.flat:hover {
-            background-color: alpha(@window_fg_color, 0.12);
-        }
-        .media-bar button.flat:active {
-            background-color: alpha(@window_fg_color, 0.22);
-        }
-        row.combo popover listview row:selected {
-            background-color: alpha(@accent_bg_color, 0.22);
-            border-radius: 6px;
-        }
-        .slim-progress trough,
-        .slim-progress progress {
-            min-height: 5px;
-            border-radius: 9999px;
-        }
-        .bottom-bar {
-            padding: 6px 16px 14px 16px;
-        }
-        .timeline-scale trough highlight {
-            background-color: transparent;
-        }
-        .timeline-scale slider {
-            background: transparent;
-            border: none;
-            box-shadow: none;
-        }
-        ",
-    );
-    if let Some(display) = gdk::Display::default() {
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &provider,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    });
+}
+
+struct SidebarWidgets {
+    size_row: adw::SpinRow,
+    codec_row: gtk::DropDown,
+    res_row: gtk::DropDown,
+    output_row: adw::ActionRow,
+    save_as_btn: gtk::Button,
+    audio_row: adw::SwitchRow,
+    subtitle_row: adw::SwitchRow,
+    two_pass_row: adw::SwitchRow,
+    extra_quality_row: adw::SwitchRow,
+    brightness_row: adw::SpinRow,
+    reset_brightness_btn: gtk::Button,
+    start_row: adw::SpinRow,
+    end_row: adw::SpinRow,
+    jump_start_btn: gtk::Button,
+    jump_end_btn: gtk::Button,
+    bitrate_row: adw::ActionRow,
+}
+
+struct PlayerWidgets {
+    crop_bar: gtk::Box,
+    crop_label: gtk::Label,
+    reset_crop_btn: gtk::Button,
+    play_trim_btn: gtk::Button,
+    jump_start_btn: gtk::Button,
+    seek_back_1s_btn: gtk::Button,
+    step_back_1f_btn: gtk::Button,
+    step_fwd_1f_btn: gtk::Button,
+    seek_fwd_1s_btn: gtk::Button,
+    jump_end_btn: gtk::Button,
+    set_start_btn: gtk::Button,
+    set_end_btn: gtk::Button,
+    reset_trim_btn: gtk::Button,
+    crop_btn: gtk::Button,
+    mediainfo_btn: gtk::Button,
+    scrub_adj: gtk::Adjustment,
+    scrub_scale: gtk::Scale,
+    timeline_overlay: gtk::DrawingArea,
+    time_label: gtk::Label,
+}
+
+struct ActionWidgets {
+    progress_box: gtk::Box,
+    status_label: gtk::Label,
+    copy_error_btn: gtk::Button,
+    progress_bar: gtk::ProgressBar,
+    preview_pill_btn: gtk::Button,
+    log_btn: gtk::Button,
+    view_output_btn: gtk::Button,
+    convert_btn: gtk::Button,
+    cancel_btn: gtk::Button,
 }
 
 fn build_ui(app: &adw::Application) {
     load_css();
     install_custom_icons();
-    let state = Rc::new(RefCell::new(AppState::default()));
+    let mpv_gl = MpvGlPlayer::new();
+    let state = Rc::new(RefCell::new(AppState {
+        mpv_gl: Some(mpv_gl.clone()),
+        ..AppState::default()
+    }));
 
     let toast_overlay = adw::ToastOverlay::new();
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Yotsuba")
-        .default_width(980)
+        .default_width(1020)
         .default_height(700)
         .content(&toast_overlay)
         .build();
@@ -268,14 +268,14 @@ fn build_ui(app: &adw::Application) {
         adw::StatusPage::builder()
             .paintable(tex)
             .title("Yotsuba")
-            .description("GTK WebM Converter — craft crisp, size-limited clips")
+            .description("WebM Converter For Bakas!")
             .child(&empty_choose_btn)
             .build()
     } else {
         adw::StatusPage::builder()
             .icon_name(APP_ID)
             .title("Yotsuba")
-            .description("GTK WebM Converter — craft crisp, size-limited clips")
+            .description("WebM Converter For Bakas!")
             .child(&empty_choose_btn)
             .build()
     };
@@ -286,15 +286,15 @@ fn build_ui(app: &adw::Application) {
     // 2. WORKSPACE (Constrict-inspired AdwOverlaySplitView)
     // =========================================================
     let split_view = adw::OverlaySplitView::builder()
-        .min_sidebar_width(280.0)
-        .max_sidebar_width(320.0)
-        .sidebar_width_fraction(0.32)
+        .min_sidebar_width(340.0)
+        .max_sidebar_width(380.0)
+        .sidebar_width_fraction(0.36)
         .show_sidebar(true)
         .build();
 
     let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
         adw::BreakpointConditionLengthType::MaxWidth,
-        680.0,
+        880.0,
         adw::LengthUnit::Sp,
     ));
     breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
@@ -316,14 +316,12 @@ fn build_ui(app: &adw::Application) {
     let prefs_page = adw::PreferencesPage::new();
 
     // Group: Output
-    let target_group = adw::PreferencesGroup::builder()
-        .title("Output")
-        .build();
+    let target_group = adw::PreferencesGroup::builder().title("Output").build();
 
     let size_adj = gtk::Adjustment::new(4.0, 0.5, 100.0, 0.5, 1.0, 0.0);
     let size_row = adw::SpinRow::builder()
         .title("File Size Limit (MB)")
-        .subtitle("Keep output under this size")
+        .title_lines(1)
         .adjustment(&size_adj)
         .digits(1)
         .build();
@@ -333,6 +331,7 @@ fn build_ui(app: &adw::Application) {
     let codec_model = gtk::StringList::new(&codec_strings);
     let codec_action_row = adw::ActionRow::builder()
         .title("Video Format")
+        .title_lines(1)
         .build();
     let codec_row = gtk::DropDown::builder()
         .model(&codec_model)
@@ -345,9 +344,7 @@ fn build_ui(app: &adw::Application) {
 
     let res_strings: Vec<&str> = MaxResolution::all().iter().map(|r| r.label()).collect();
     let res_model = gtk::StringList::new(&res_strings);
-    let res_action_row = adw::ActionRow::builder()
-        .title("Resolution")
-        .build();
+    let res_action_row = adw::ActionRow::builder().title("Resolution").build();
     let res_row = gtk::DropDown::builder()
         .model(&res_model)
         .selected(0)
@@ -382,7 +379,7 @@ fn build_ui(app: &adw::Application) {
     let audio_row = adw::SwitchRow::builder()
         .title("Keep Audio")
         .subtitle("Include the original audio track")
-        .active(true)
+        .active(false)
         .build();
     streams_group.add(&audio_row);
 
@@ -396,30 +393,39 @@ fn build_ui(app: &adw::Application) {
     prefs_page.add(&streams_group);
 
     // Group: Quality
-    let quality_group = adw::PreferencesGroup::builder()
-        .title("Quality")
-        .build();
+    let quality_group = adw::PreferencesGroup::builder().title("Quality").build();
 
     let two_pass_row = adw::SwitchRow::builder()
         .title("Two-Pass Encoding")
-        .subtitle("Better quality for a strict file size")
         .active(true)
         .build();
     quality_group.add(&two_pass_row);
 
     let extra_quality_row = adw::SwitchRow::builder()
         .title("High Quality Mode")
-        .subtitle("Slower encoding with sharper detail")
         .active(true)
         .build();
     quality_group.add(&extra_quality_row);
 
+    let brightness_adj = gtk::Adjustment::new(0.0, -1.0, 1.0, 0.05, 0.25, 0.0);
+    let brightness_row = adw::SpinRow::builder()
+        .title("Brightness")
+        .adjustment(&brightness_adj)
+        .digits(2)
+        .build();
+    let reset_brightness_btn = gtk::Button::builder()
+        .icon_name("fluent-undo-symbolic")
+        .tooltip_text("Reset brightness")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    brightness_row.add_suffix(&reset_brightness_btn);
+    quality_group.add(&brightness_row);
+
     prefs_page.add(&quality_group);
 
     // Group: Summary
-    let trim_group = adw::PreferencesGroup::builder()
-        .title("Summary")
-        .build();
+    let trim_group = adw::PreferencesGroup::builder().title("Summary").build();
 
     let start_adj = gtk::Adjustment::new(0.0, 0.0, 36000.0, 0.1, 1.0, 0.0);
     let start_row = adw::SpinRow::builder()
@@ -427,6 +433,13 @@ fn build_ui(app: &adw::Application) {
         .adjustment(&start_adj)
         .digits(1)
         .build();
+    let jump_start_sidebar_btn = gtk::Button::builder()
+        .icon_name("fluent-previous-symbolic")
+        .tooltip_text("Jump to Trim Start")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    start_row.add_suffix(&jump_start_sidebar_btn);
     trim_group.add(&start_row);
 
     let end_adj = gtk::Adjustment::new(0.0, 0.1, 36000.0, 0.1, 1.0, 0.0);
@@ -435,6 +448,13 @@ fn build_ui(app: &adw::Application) {
         .adjustment(&end_adj)
         .digits(1)
         .build();
+    let jump_end_sidebar_btn = gtk::Button::builder()
+        .icon_name("fluent-next-symbolic")
+        .tooltip_text("Jump to Trim End")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    end_row.add_suffix(&jump_end_sidebar_btn);
     trim_group.add(&end_row);
 
     let bitrate_row = adw::ActionRow::builder()
@@ -444,6 +464,41 @@ fn build_ui(app: &adw::Application) {
     trim_group.add(&bitrate_row);
 
     prefs_page.add(&trim_group);
+
+    let sidebar = SidebarWidgets {
+        size_row,
+        codec_row,
+        res_row,
+        output_row,
+        save_as_btn,
+        audio_row,
+        subtitle_row,
+        two_pass_row,
+        extra_quality_row,
+        brightness_row,
+        reset_brightness_btn,
+        start_row,
+        end_row,
+        jump_start_btn: jump_start_sidebar_btn,
+        jump_end_btn: jump_end_sidebar_btn,
+        bitrate_row,
+    };
+    let size_row = sidebar.size_row.clone();
+    let codec_row = sidebar.codec_row.clone();
+    let res_row = sidebar.res_row.clone();
+    let output_row = sidebar.output_row.clone();
+    let save_as_btn = sidebar.save_as_btn.clone();
+    let audio_row = sidebar.audio_row.clone();
+    let subtitle_row = sidebar.subtitle_row.clone();
+    let two_pass_row = sidebar.two_pass_row.clone();
+    let extra_quality_row = sidebar.extra_quality_row.clone();
+    let brightness_row = sidebar.brightness_row.clone();
+    let reset_brightness_btn = sidebar.reset_brightness_btn.clone();
+    let start_row = sidebar.start_row.clone();
+    let end_row = sidebar.end_row.clone();
+    let jump_start_sidebar_btn = sidebar.jump_start_btn.clone();
+    let jump_end_sidebar_btn = sidebar.jump_end_btn.clone();
+    let bitrate_row = sidebar.bitrate_row.clone();
 
     sidebar_scroll.set_child(Some(&prefs_page));
     sidebar_toolbar.set_content(Some(&sidebar_scroll));
@@ -494,19 +549,11 @@ fn build_ui(app: &adw::Application) {
         .spacing(10)
         .margin_top(14)
         .margin_bottom(8)
-        .margin_start(16)
-        .margin_end(16)
+        .margin_start(12)
+        .margin_end(12)
         .build();
 
-    let crop_area = gtk::DrawingArea::builder()
-        .vexpand(true)
-        .hexpand(true)
-        .content_height(240)
-        .overflow(gtk::Overflow::Hidden)
-        .build();
-    crop_area.add_css_class("preview-frame");
-    crop_area.add_css_class("card");
-    main_box.append(&crop_area);
+    main_box.append(mpv_gl.widget());
 
     // Crop info + reset icon (only visible when crop mode is enabled)
     let crop_bar = gtk::Box::builder()
@@ -522,7 +569,7 @@ fn build_ui(app: &adw::Application) {
         .css_classes(["caption", "dim-label"])
         .build();
     let reset_crop_btn = gtk::Button::builder()
-        .icon_name("view-refresh-symbolic")
+        .icon_name("fluent-replay-symbolic")
         .tooltip_text("Reset Crop")
         .css_classes(["flat", "circular"])
         .build();
@@ -537,62 +584,72 @@ fn build_ui(app: &adw::Application) {
         .css_classes(["player-card"])
         .build();
 
-    let controls_row = gtk::CenterBox::builder()
-        .css_classes(["media-bar"])
-        .build();
+    let controls_row = gtk::CenterBox::builder().css_classes(["media-bar"]).build();
 
     let center_controls = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(6)
+        .spacing(2)
         .valign(gtk::Align::Center)
         .build();
 
     let play_trim_btn = gtk::Button::builder()
-        .icon_name("media-playback-start-symbolic")
+        .icon_name("fluent-play-symbolic")
         .css_classes(["flat", "circular"])
         .valign(gtk::Align::Center)
         .tooltip_text("Play or pause preview")
         .build();
 
     let jump_start_btn = gtk::Button::builder()
-        .icon_name("media-skip-backward-symbolic")
-        .tooltip_text("Go to start")
+        .icon_name("fluent-previous-symbolic")
+        .tooltip_text("Jump to Trim Start")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    let seek_back_1s_btn = gtk::Button::builder()
+        .icon_name("fluent-rewind-symbolic")
+        .tooltip_text("Back 1 second")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
     let step_back_1f_btn = gtk::Button::builder()
-        .icon_name("pan-start-symbolic")
+        .icon_name("fluent-chevron-left-symbolic")
         .tooltip_text("Back 1 frame")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
     let step_fwd_1f_btn = gtk::Button::builder()
-        .icon_name("pan-end-symbolic")
+        .icon_name("fluent-chevron-right-symbolic")
         .tooltip_text("Forward 1 frame")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
+    let seek_fwd_1s_btn = gtk::Button::builder()
+        .icon_name("fluent-fast-forward-symbolic")
+        .tooltip_text("Forward 1 second")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
     let jump_end_btn = gtk::Button::builder()
-        .icon_name("media-skip-forward-symbolic")
-        .tooltip_text("Go to end")
+        .icon_name("fluent-next-symbolic")
+        .tooltip_text("Jump to Trim End")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
 
     let set_start_btn = gtk::Button::builder()
-        .icon_name("go-first-symbolic")
+        .icon_name("fluent-set-start-symbolic")
         .tooltip_text("Set Trim Start Here")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
     let set_end_btn = gtk::Button::builder()
-        .icon_name("go-last-symbolic")
+        .icon_name("fluent-set-end-symbolic")
         .tooltip_text("Set Trim End Here")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
         .build();
     let reset_trim_btn = gtk::Button::builder()
-        .icon_name("edit-undo-symbolic")
+        .icon_name("fluent-undo-symbolic")
         .tooltip_text("Reset Trim")
         .valign(gtk::Align::Center)
         .css_classes(["flat", "circular"])
@@ -604,28 +661,30 @@ fn build_ui(app: &adw::Application) {
         .valign(gtk::Align::Center)
         .build();
 
-    let crop_toggle_btn = gtk::ToggleButton::builder()
+    let crop_btn = gtk::Button::builder()
         .icon_name("crop-symbolic")
         .css_classes(["flat", "circular"])
         .valign(gtk::Align::Center)
-        .tooltip_text("Crop frame")
+        .tooltip_text("Crop video…")
         .build();
 
     let mediainfo_btn = gtk::Button::builder()
         .icon_name("mediainfo-symbolic")
         .css_classes(["flat", "circular"])
         .valign(gtk::Align::Center)
-        .tooltip_text("Video details")
+        .tooltip_text("Audio and Video Properties")
         .build();
 
-    end_controls.append(&crop_toggle_btn);
+    end_controls.append(&crop_btn);
     end_controls.append(&mediainfo_btn);
 
     center_controls.append(&set_start_btn);
     center_controls.append(&jump_start_btn);
+    center_controls.append(&seek_back_1s_btn);
     center_controls.append(&step_back_1f_btn);
     center_controls.append(&play_trim_btn);
     center_controls.append(&step_fwd_1f_btn);
+    center_controls.append(&seek_fwd_1s_btn);
     center_controls.append(&jump_end_btn);
     center_controls.append(&set_end_btn);
     center_controls.append(&reset_trim_btn);
@@ -656,12 +715,53 @@ fn build_ui(app: &adw::Application) {
     scrub_overlay.add_overlay(&timeline_overlay);
 
     let time_label = gtk::Label::builder()
-        .label("0.00s / 0.0s")
+        .label("0:00.00 / 0:00")
         .css_classes(["caption", "numeric", "dim-label"])
         .halign(gtk::Align::End)
         .build();
     scrub_box.append(&scrub_overlay);
     scrub_box.append(&time_label);
+
+    let player = PlayerWidgets {
+        crop_bar,
+        crop_label,
+        reset_crop_btn,
+        play_trim_btn,
+        jump_start_btn,
+        seek_back_1s_btn,
+        step_back_1f_btn,
+        step_fwd_1f_btn,
+        seek_fwd_1s_btn,
+        jump_end_btn,
+        set_start_btn,
+        set_end_btn,
+        reset_trim_btn,
+        crop_btn,
+        mediainfo_btn,
+        scrub_adj,
+        scrub_scale,
+        timeline_overlay,
+        time_label,
+    };
+    let crop_bar = player.crop_bar.clone();
+    let crop_label = player.crop_label.clone();
+    let reset_crop_btn = player.reset_crop_btn.clone();
+    let play_trim_btn = player.play_trim_btn.clone();
+    let jump_start_btn = player.jump_start_btn.clone();
+    let seek_back_1s_btn = player.seek_back_1s_btn.clone();
+    let step_back_1f_btn = player.step_back_1f_btn.clone();
+    let step_fwd_1f_btn = player.step_fwd_1f_btn.clone();
+    let seek_fwd_1s_btn = player.seek_fwd_1s_btn.clone();
+    let jump_end_btn = player.jump_end_btn.clone();
+    let set_start_btn = player.set_start_btn.clone();
+    let set_end_btn = player.set_end_btn.clone();
+    let reset_trim_btn = player.reset_trim_btn.clone();
+    let crop_btn = player.crop_btn.clone();
+    let mediainfo_btn = player.mediainfo_btn.clone();
+    let scrub_adj = player.scrub_adj.clone();
+    let scrub_scale = player.scrub_scale.clone();
+    let timeline_overlay = player.timeline_overlay.clone();
+    let time_label = player.time_label.clone();
 
     player_card.append(&controls_row);
     player_card.append(&scrub_box);
@@ -687,7 +787,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let status_label = gtk::Label::builder()
         .label("Ready")
-        .halign(gtk::Align::Start)
+        .xalign(0.0)
         .hexpand(true)
         .selectable(true)
         .wrap(true)
@@ -697,6 +797,7 @@ fn build_ui(app: &adw::Application) {
     let status_scroll = gtk::ScrolledWindow::builder()
         .child(&status_label)
         .hexpand(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
         .propagate_natural_height(true)
         .max_content_height(72)
         .build();
@@ -725,7 +826,7 @@ fn build_ui(app: &adw::Application) {
         .build();
 
     let preview_pill_content = adw::ButtonContent::builder()
-        .icon_name("media-playback-start-symbolic")
+        .icon_name("fluent-play-symbolic")
         .label("Preview")
         .build();
     let preview_pill_btn = gtk::Button::builder()
@@ -733,6 +834,13 @@ fn build_ui(app: &adw::Application) {
         .css_classes(["pill"])
         .valign(gtk::Align::Center)
         .tooltip_text("Preview trimmed & cropped output")
+        .build();
+
+    let log_btn = gtk::Button::builder()
+        .icon_name("utilities-terminal-symbolic")
+        .css_classes(["flat", "circular"])
+        .valign(gtk::Align::Center)
+        .tooltip_text("View encoding log")
         .build();
 
     let action_spacer = gtk::Box::builder().hexpand(true).build();
@@ -770,6 +878,7 @@ fn build_ui(app: &adw::Application) {
     end_action_box.append(&convert_btn);
 
     action_row.append(&preview_pill_btn);
+    action_row.append(&log_btn);
     action_row.append(&action_spacer);
     action_row.append(&end_action_box);
     bottom_bar.append(&action_row);
@@ -779,31 +888,26 @@ fn build_ui(app: &adw::Application) {
     root_stack.add_named(&split_view, Some("workspace"));
     root_stack.set_visible_child_name("empty");
 
-    // Helper: compute crop rectangle in original video pixels
-    let compute_crop_rect = |st: &AppState| -> Option<CropRect> {
-        if !st.crop.enabled {
-            return None;
-        }
-        let info = st.media_info.as_ref()?;
-        let (x0, y0, x1, y1) = st.crop.norm;
-        if x0 <= 0.005 && y0 <= 0.005 && x1 >= 0.995 && y1 >= 0.995 {
-            return None;
-        }
-        let x = ((x0 * info.width as f64).round() as u32).min(info.width.saturating_sub(2));
-        let y = ((y0 * info.height as f64).round() as u32).min(info.height.saturating_sub(2));
-        let w = (((x1 - x0) * info.width as f64).round() as u32)
-            .max(16)
-            .min(info.width - x);
-        let h = (((y1 - y0) * info.height as f64).round() as u32)
-            .max(16)
-            .min(info.height - y);
-        Some(CropRect {
-            x: (x / 2) * 2,
-            y: (y / 2) * 2,
-            width: ((w / 2) * 2).max(16),
-            height: ((h / 2) * 2).max(16),
-        })
+    let actions = ActionWidgets {
+        progress_box,
+        status_label,
+        copy_error_btn,
+        progress_bar,
+        preview_pill_btn,
+        log_btn,
+        view_output_btn,
+        convert_btn,
+        cancel_btn,
     };
+    let progress_box = actions.progress_box.clone();
+    let status_label = actions.status_label.clone();
+    let copy_error_btn = actions.copy_error_btn.clone();
+    let progress_bar = actions.progress_bar.clone();
+    let preview_pill_btn = actions.preview_pill_btn.clone();
+    let log_btn = actions.log_btn.clone();
+    let view_output_btn = actions.view_output_btn.clone();
+    let convert_btn = actions.convert_btn.clone();
+    let cancel_btn = actions.cancel_btn.clone();
 
     // Helper: refresh crop label
     let refresh_crop_label = {
@@ -827,227 +931,68 @@ fn build_ui(app: &adw::Application) {
         }
     };
 
-    // Helper: load a preview frame at `ts` asynchronously (coalesced)
+    // Helper: seek preview frame at `ts` via libmpv OpenGL
     let request_preview_frame = {
         let state = state.clone();
-        let crop_area = crop_area.clone();
         move |ts: f64| {
-            start_frame_fetch(state.clone(), crop_area.clone(), ts);
+            let st = state.borrow();
+            if let Some(ref mpv) = st.mpv_gl {
+                mpv.seek(ts, true);
+            }
         }
     };
 
-    // Draw function for interactive crop canvas (and trimmed preview playback)
+    // Sync libmpv playback / frame-step position with scrubber
     {
         let state = state.clone();
-        crop_area.set_draw_func(move |_area, cr, width, height| {
-            let w = width as f64;
-            let h = height as f64;
-
-            cr.set_source_rgb(0.08, 0.08, 0.1);
-            cr.rectangle(0.0, 0.0, w, h);
-            let _ = cr.fill();
-
-            let st = state.borrow();
-            let Some(ref surface) = st.crop.surface else {
-                return;
+        let mpv_gl = mpv_gl.clone();
+        let mpv_widget = mpv_gl.widget().clone();
+        let scrub_adj = scrub_adj.clone();
+        let play_trim_btn = play_trim_btn.clone();
+        mpv_widget.add_tick_callback(move |_, _| {
+            let (playing, step_pending, prev_ts) = {
+                let st = state.borrow();
+                (
+                    st.is_playing_preview,
+                    st.frame_step_pending,
+                    st.preview_time,
+                )
             };
-            let (fw, fh) = st.crop.frame_size;
-            if fw <= 0 || fh <= 0 {
-                return;
-            }
+            let res = mpv_gl.poll_events(step_pending);
 
-            let rect = fit_rect(w, h, fw as f64, fh as f64);
-
-            cr.save().ok();
-            cr.translate(rect.0, rect.1);
-            cr.scale(rect.2 / fw as f64, rect.3 / fh as f64);
-            let _ = cr.set_source_surface(surface, 0.0, 0.0);
-            let _ = cr.paint();
-            cr.restore().ok();
-
-            if st.is_playing_preview || !st.crop.enabled {
-                return;
-            }
-
-            let (nx0, ny0, nx1, ny1) = st.crop.norm;
-            let cx0 = rect.0 + nx0 * rect.2;
-            let cy0 = rect.1 + ny0 * rect.3;
-            let cx1 = rect.0 + nx1 * rect.2;
-            let cy1 = rect.1 + ny1 * rect.3;
-            let cw = cx1 - cx0;
-            let ch = cy1 - cy0;
-
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.50);
-            cr.rectangle(rect.0, rect.1, rect.2, cy0 - rect.1);
-            cr.rectangle(rect.0, cy1, rect.2, (rect.1 + rect.3) - cy1);
-            cr.rectangle(rect.0, cy0, cx0 - rect.0, ch);
-            cr.rectangle(cx1, cy0, (rect.0 + rect.2) - cx1, ch);
-            let _ = cr.fill();
-
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.28);
-            cr.set_line_width(1.0);
-            for i in 1..=2 {
-                let f = i as f64 / 3.0;
-                cr.move_to(cx0 + cw * f, cy0);
-                cr.line_to(cx0 + cw * f, cy1);
-                cr.move_to(cx0, cy0 + ch * f);
-                cr.line_to(cx1, cy0 + ch * f);
-            }
-            let _ = cr.stroke();
-
-            cr.set_source_rgba(0.208, 0.518, 0.894, 0.95);
-            cr.set_line_width(2.0);
-            cr.rectangle(cx0, cy0, cw, ch);
-            let _ = cr.stroke();
-
-            let r = 5.5;
-            for (hx, hy) in [(cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)] {
-                cr.arc(hx, hy, r, 0.0, std::f64::consts::TAU);
-                cr.set_source_rgb(1.0, 1.0, 1.0);
-                let _ = cr.fill_preserve();
-                cr.set_source_rgba(0.208, 0.518, 0.894, 1.0);
-                cr.set_line_width(1.75);
-                let _ = cr.stroke();
-            }
-        });
-    }
-
-    // GestureDrag for interactive crop
-    let crop_drag = gtk::GestureDrag::new();
-    {
-        let state = state.clone();
-        let crop_area = crop_area.clone();
-        crop_drag.connect_drag_begin(move |_g, sx, sy| {
-            let w = crop_area.width() as f64;
-            let h = crop_area.height() as f64;
-            let mut st = state.borrow_mut();
-            if st.is_playing_preview || !st.crop.enabled {
-                return;
-            }
-            let (fw, fh) = st.crop.frame_size;
-            if fw <= 0 || fh <= 0 {
-                return;
-            }
-            let rect = fit_rect(w, h, fw as f64, fh as f64);
-            let ix = ((sx - rect.0) / rect.2).clamp(0.0, 1.0);
-            let iy = ((sy - rect.1) / rect.3).clamp(0.0, 1.0);
-
-            let (nx0, ny0, nx1, ny1) = st.crop.norm;
-            let cx0 = rect.0 + nx0 * rect.2;
-            let cy0 = rect.1 + ny0 * rect.3;
-            let cx1 = rect.0 + nx1 * rect.2;
-            let cy1 = rect.1 + ny1 * rect.3;
-
-            let hit = 16.0;
-            let near = |px: f64, py: f64| (sx - px).abs() <= hit && (sy - py).abs() <= hit;
-
-            let mode = if near(cx0, cy0) {
-                DragMode::TopLeft
-            } else if near(cx1, cy0) {
-                DragMode::TopRight
-            } else if near(cx0, cy1) {
-                DragMode::BottomLeft
-            } else if near(cx1, cy1) {
-                DragMode::BottomRight
-            } else if sx >= cx0 && sx <= cx1 && sy >= cy0 && sy <= cy1 {
-                DragMode::Move
-            } else {
-                DragMode::NewRect
-            };
-
-            st.crop.drag_mode = mode;
-            st.crop.drag_start_img = (ix, iy);
-            st.crop.drag_orig_norm = st.crop.norm;
-        });
-    }
-    {
-        let state = state.clone();
-        let crop_area = crop_area.clone();
-        let refresh_crop_label = refresh_crop_label.clone();
-        crop_drag.connect_drag_update(move |g, ox, oy| {
-            let Some((sx, sy)) = g.start_point() else {
-                return;
-            };
-            let w = crop_area.width() as f64;
-            let h = crop_area.height() as f64;
+            if playing {
+                if let Some(ts) = res.time_pos
+                    && (ts - prev_ts).abs() >= 0.08
+                {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.suppress_trim_sync = true;
+                        st.preview_time = ts;
+                    }
+                    scrub_adj.set_value(ts);
+                    state.borrow_mut().suppress_trim_sync = false;
+                }
+                if res.playback_ended {
+                    let restore_ts = state.borrow().preview_time;
+                    stop_preview_playback(&state, &play_trim_btn);
+                    mpv_gl.seek(restore_ts, true);
+                }
+            } else if step_pending
+                && let Some(ts) = res.time_pos
+                && (ts - prev_ts).abs() > 0.001
             {
-                let mut st = state.borrow_mut();
-                let (fw, fh) = st.crop.frame_size;
-                if fw <= 0 || fh <= 0 || st.crop.drag_mode == DragMode::None {
-                    return;
+                {
+                    let mut st = state.borrow_mut();
+                    st.frame_step_pending = false;
+                    st.suppress_trim_sync = true;
+                    st.preview_time = ts;
                 }
-                let rect = fit_rect(w, h, fw as f64, fh as f64);
-                let cur_x = ((sx + ox - rect.0) / rect.2).clamp(0.0, 1.0);
-                let cur_y = ((sy + oy - rect.1) / rect.3).clamp(0.0, 1.0);
-                let (dx, dy) = (
-                    cur_x - st.crop.drag_start_img.0,
-                    cur_y - st.crop.drag_start_img.1,
-                );
-                let (ox0, oy0, ox1, oy1) = st.crop.drag_orig_norm;
-                let min_span = 0.05;
-
-                match st.crop.drag_mode {
-                    DragMode::Move => {
-                        let bw = ox1 - ox0;
-                        let bh = oy1 - oy0;
-                        let nx0 = (ox0 + dx).clamp(0.0, 1.0 - bw);
-                        let ny0 = (oy0 + dy).clamp(0.0, 1.0 - bh);
-                        st.crop.norm = (nx0, ny0, nx0 + bw, ny0 + bh);
-                    }
-                    DragMode::TopLeft => {
-                        st.crop.norm = (
-                            cur_x.min(ox1 - min_span),
-                            cur_y.min(oy1 - min_span),
-                            ox1,
-                            oy1,
-                        );
-                    }
-                    DragMode::TopRight => {
-                        st.crop.norm = (
-                            ox0,
-                            cur_y.min(oy1 - min_span),
-                            cur_x.max(ox0 + min_span),
-                            oy1,
-                        );
-                    }
-                    DragMode::BottomLeft => {
-                        st.crop.norm = (
-                            cur_x.min(ox1 - min_span),
-                            oy0,
-                            ox1,
-                            cur_y.max(oy0 + min_span),
-                        );
-                    }
-                    DragMode::BottomRight => {
-                        st.crop.norm = (
-                            ox0,
-                            oy0,
-                            cur_x.max(ox0 + min_span),
-                            cur_y.max(oy0 + min_span),
-                        );
-                    }
-                    DragMode::NewRect => {
-                        let (sx0, sy0) = st.crop.drag_start_img;
-                        let nx0 = sx0.min(cur_x);
-                        let ny0 = sy0.min(cur_y);
-                        let nx1 = sx0.max(cur_x).max(nx0 + min_span).min(1.0);
-                        let ny1 = sy0.max(cur_y).max(ny0 + min_span).min(1.0);
-                        st.crop.norm = (nx0, ny0, nx1, ny1);
-                    }
-                    DragMode::None => {}
-                }
+                scrub_adj.set_value(ts);
+                state.borrow_mut().suppress_trim_sync = false;
             }
-            crop_area.queue_draw();
-            refresh_crop_label();
+            glib::ControlFlow::Continue
         });
     }
-    {
-        let state = state.clone();
-        crop_drag.connect_drag_end(move |_, _, _| {
-            state.borrow_mut().crop.drag_mode = DragMode::None;
-        });
-    }
-    crop_area.add_controller(crop_drag);
 
     // Draw Adobe-style In/Out flag markers & [Start .. Playhead] blue progress on the timeline
     {
@@ -1183,6 +1128,7 @@ fn build_ui(app: &adw::Application) {
         let scrub_adj = scrub_adj.clone();
         let time_label = time_label.clone();
         let codec_row = codec_row.clone();
+        let brightness_row = brightness_row.clone();
         let status_label = status_label.clone();
         let progress_bar = progress_bar.clone();
         let progress_box = progress_box.clone();
@@ -1190,7 +1136,6 @@ fn build_ui(app: &adw::Application) {
         let refresh_estimates = refresh_estimates.clone();
         let refresh_crop_label = refresh_crop_label.clone();
         let request_preview_frame = request_preview_frame.clone();
-        let crop_toggle_btn = crop_toggle_btn.clone();
         let crop_bar = crop_bar.clone();
 
         move |path: PathBuf| {
@@ -1222,11 +1167,11 @@ fn build_ui(app: &adw::Application) {
             let scrub_adj = scrub_adj.clone();
             let time_label = time_label.clone();
             let codec_row = codec_row.clone();
+            let brightness_row = brightness_row.clone();
             let toast_overlay = toast_overlay.clone();
             let refresh_estimates = refresh_estimates.clone();
             let refresh_crop_label = refresh_crop_label.clone();
             let request_preview_frame = request_preview_frame.clone();
-            let crop_toggle_btn = crop_toggle_btn.clone();
             let crop_bar = crop_bar.clone();
 
             glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
@@ -1240,7 +1185,7 @@ fn build_ui(app: &adw::Application) {
                         output_row.set_subtitle(&shorten_filename(out_name, 26));
                     }
 
-                    let preview_ts = (info.duration_secs * 0.1).min(1.0);
+                    let preview_ts = 0.0_f64;
                     {
                         let mut st = state.borrow_mut();
                         st.suppress_trim_sync = true;
@@ -1249,6 +1194,10 @@ fn build_ui(app: &adw::Application) {
                         st.crop = CropState::default();
                         st.preview_time = preview_ts;
                         st.media_info = Some(info.clone());
+                        if let Some(ref mpv) = st.mpv_gl {
+                            mpv.set_crop(None);
+                            mpv.load(&path);
+                        }
                     }
 
                     start_adj.set_upper(info.duration_secs);
@@ -1258,13 +1207,14 @@ fn build_ui(app: &adw::Application) {
                     scrub_adj.set_upper(info.duration_secs);
                     scrub_adj.set_value(preview_ts);
                     time_label.set_label(&format!(
-                        "{preview_ts:.2}s / {:.1}s",
-                        info.duration_secs
+                        "{} / {}",
+                        format_timestamp(preview_ts, true),
+                        format_timestamp(info.duration_secs, false)
                     ));
                     state.borrow_mut().suppress_trim_sync = false;
 
                     root_stack.set_visible_child_name("workspace");
-                    crop_toggle_btn.set_active(false);
+                    brightness_row.set_value(0.0);
                     crop_bar.set_visible(false);
                     convert_btn.set_sensitive(true);
                     refresh_crop_label();
@@ -1273,7 +1223,8 @@ fn build_ui(app: &adw::Application) {
                     glib::ControlFlow::Break
                 }
                 Ok(Err(err)) => {
-                    toast_overlay.add_toast(adw::Toast::new(&format!("Failed to read video: {err}")));
+                    toast_overlay
+                        .add_toast(adw::Toast::new(&format!("Failed to read video: {err}")));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -1282,13 +1233,14 @@ fn build_ui(app: &adw::Application) {
         }
     };
 
-    // Scrubber change handler
+    // Scrubber change handler (fast keyframe seek during drag, exact seek 180ms after settle)
     {
         let state = state.clone();
         let time_label = time_label.clone();
         let play_trim_btn = play_trim_btn.clone();
         let timeline_overlay = timeline_overlay.clone();
         let request_preview_frame = request_preview_frame.clone();
+        let seek_gen = Rc::new(std::cell::Cell::new(0_u64));
         scrub_scale.connect_value_changed(move |scale| {
             let ts = scale.value();
             let (dur, suppress) = {
@@ -1301,21 +1253,40 @@ fn build_ui(app: &adw::Application) {
                     .unwrap_or(0.0);
                 (dur, st.suppress_trim_sync)
             };
-            time_label.set_label(&format!("{ts:.2}s / {dur:.1}s"));
+            time_label.set_label(&format!(
+                "{} / {}",
+                format_timestamp(ts, true),
+                format_timestamp(dur, false)
+            ));
             timeline_overlay.queue_draw();
             if !suppress {
                 stop_preview_playback(&state, &play_trim_btn);
                 request_preview_frame(ts);
+
+                let seq = seek_gen.get().wrapping_add(1);
+                seek_gen.set(seq);
+                let seek_gen_c = seek_gen.clone();
+                let state_c = state.clone();
+                glib::timeout_add_local_once(Duration::from_millis(180), move || {
+                    if seek_gen_c.get() == seq {
+                        let st = state_c.borrow();
+                        if !st.is_playing_preview
+                            && let Some(ref mpv) = st.mpv_gl
+                        {
+                            mpv.seek(ts, true);
+                        }
+                    }
+                });
             }
         });
     }
 
     // Frame stepping & jump transport handlers
-    let step_by = {
+    let step_by: Rc<dyn Fn(f64)> = {
         let state = state.clone();
         let scrub_adj = scrub_adj.clone();
         let play_trim_btn = play_trim_btn.clone();
-        move |delta_secs: f64| {
+        Rc::new(move |delta_secs: f64| {
             stop_preview_playback(&state, &play_trim_btn);
             let (cur, dur) = {
                 let st = state.borrow();
@@ -1327,97 +1298,79 @@ fn build_ui(app: &adw::Application) {
                 (st.preview_time, dur)
             };
             let target = (cur + delta_secs).clamp(0.0, dur);
+            {
+                let mut st = state.borrow_mut();
+                st.suppress_trim_sync = true;
+                st.preview_time = target;
+            }
             scrub_adj.set_value(target);
-        }
+            {
+                let mut st = state.borrow_mut();
+                st.suppress_trim_sync = false;
+                if let Some(ref mpv) = st.mpv_gl {
+                    mpv.seek(target, true);
+                }
+            }
+        })
     };
 
     {
         let step_by = step_by.clone();
-        let state = state.clone();
-        step_back_1f_btn.connect_clicked(move |_| {
-            let fps = state
-                .borrow()
-                .media_info
-                .as_ref()
-                .map(|m| m.fps)
-                .unwrap_or(30.0);
-            step_by(-1.0 / fps);
-        });
+        seek_back_1s_btn.connect_clicked(move |_| step_by(-1.0));
     }
     {
         let step_by = step_by.clone();
-        let state = state.clone();
-        step_fwd_1f_btn.connect_clicked(move |_| {
-            let fps = state
-                .borrow()
-                .media_info
-                .as_ref()
-                .map(|m| m.fps)
-                .unwrap_or(30.0);
-            step_by(1.0 / fps);
-        });
+        seek_fwd_1s_btn.connect_clicked(move |_| step_by(1.0));
     }
-    {
-        let state = state.clone();
-        let scrub_adj = scrub_adj.clone();
-        let start_row = start_row.clone();
-        let play_trim_btn = play_trim_btn.clone();
-        jump_start_btn.connect_clicked(move |_| {
-            stop_preview_playback(&state, &play_trim_btn);
-            scrub_adj.set_value(start_row.value());
-        });
-    }
-    {
-        let state = state.clone();
-        let scrub_adj = scrub_adj.clone();
-        let end_row = end_row.clone();
-        let play_trim_btn = play_trim_btn.clone();
-        jump_end_btn.connect_clicked(move |_| {
-            stop_preview_playback(&state, &play_trim_btn);
-            scrub_adj.set_value(end_row.value());
-        });
-    }
+    connect_frame_step(
+        &step_back_1f_btn,
+        false,
+        &state,
+        &play_trim_btn,
+        step_by.clone(),
+    );
+    connect_frame_step(&step_fwd_1f_btn, true, &state, &play_trim_btn, step_by);
+    connect_jump_to_trim(
+        &jump_start_sidebar_btn,
+        &state,
+        &play_trim_btn,
+        &scrub_adj,
+        &start_row,
+    );
+    connect_jump_to_trim(
+        &jump_end_sidebar_btn,
+        &state,
+        &play_trim_btn,
+        &scrub_adj,
+        &end_row,
+    );
+    connect_jump_to_trim(
+        &jump_start_btn,
+        &state,
+        &play_trim_btn,
+        &scrub_adj,
+        &start_row,
+    );
+    connect_jump_to_trim(&jump_end_btn, &state, &play_trim_btn, &scrub_adj, &end_row);
 
-    // Sync bottom Preview pill button with circular Play/Pause button
-    {
-        let play_trim_btn_ref = play_trim_btn.clone();
-        preview_pill_btn.connect_clicked(move |_| {
-            play_trim_btn_ref.emit_clicked();
-        });
-        let preview_pill_content = preview_pill_content.clone();
-        play_trim_btn.connect_icon_name_notify(move |btn| {
-            let playing = btn.icon_name().as_deref() == Some("media-playback-pause-symbolic");
-            if playing {
-                preview_pill_content.set_icon_name("media-playback-pause-symbolic");
-                preview_pill_content.set_label("Pause");
-            } else {
-                preview_pill_content.set_icon_name("media-playback-start-symbolic");
-                preview_pill_content.set_label("Preview");
-            }
-        });
-    }
-
-    // Play / Pause / Resume Trimmed & Cropped Preview
+    // Separate Output Preview window (shows final trim, crop, brightness, audio, subtitles)
     {
         let state = state.clone();
+        let window = window.clone();
         let play_trim_btn = play_trim_btn.clone();
         let start_row = start_row.clone();
         let end_row = end_row.clone();
+        let audio_row = audio_row.clone();
         let subtitle_row = subtitle_row.clone();
-        let scrub_adj = scrub_adj.clone();
-        let crop_area = crop_area.clone();
-        let request_preview_frame = request_preview_frame.clone();
+        let brightness_row = brightness_row.clone();
+        let res_row = res_row.clone();
 
-        let play_btn_target = play_trim_btn.clone();
-        play_btn_target.connect_clicked(move |_| {
+        preview_pill_btn.connect_clicked(move |_| {
             if state.borrow().is_playing_preview {
-                let ts = state.borrow().preview_time;
                 stop_preview_playback(&state, &play_trim_btn);
-                request_preview_frame(ts);
-                return;
             }
 
-            let (path, info, crop, cur_ts) = {
+            let (path, info, crop_tuple) = {
                 let st = state.borrow();
                 let Some(ref path) = st.input_path else {
                     return;
@@ -1425,11 +1378,70 @@ fn build_ui(app: &adw::Application) {
                 let Some(ref info) = st.media_info else {
                     return;
                 };
-                (path.clone(), info.clone(), compute_crop_rect(&st), st.preview_time)
+                let c = compute_crop_rect(&st).map(|c| (c.width, c.height, c.x, c.y));
+                (path.clone(), info.clone(), c)
             };
 
             let trim_start = start_row.value().max(0.0);
-            let end_secs = end_row.value().min(info.duration_secs).max(trim_start + 0.1);
+            let trim_end = end_row
+                .value()
+                .min(info.duration_secs)
+                .max(trim_start + 0.1);
+            let include_audio = audio_row.is_active();
+            let include_subs = subtitle_row.is_active();
+            let brightness = brightness_row.value();
+
+            let max_res = MaxResolution::all()
+                .get(res_row.selected() as usize)
+                .copied()
+                .unwrap_or(MaxResolution::Original);
+
+            ui::preview_dialog::show_preview_dialog(
+                &window,
+                ui::preview_dialog::PreviewDialogConfig {
+                    path,
+                    info,
+                    crop_tuple,
+                    trim_start,
+                    trim_end,
+                    include_audio,
+                    include_subs,
+                    brightness,
+                    max_res,
+                },
+            );
+        });
+    }
+
+    // Play / Pause / Resume Trimmed & Cropped Preview (libmpv OpenGL)
+    {
+        let state = state.clone();
+        let play_trim_btn = play_trim_btn.clone();
+        let start_row = start_row.clone();
+        let end_row = end_row.clone();
+        let audio_row = audio_row.clone();
+        let subtitle_row = subtitle_row.clone();
+
+        let play_btn_target = play_trim_btn.clone();
+        play_btn_target.connect_clicked(move |_| {
+            if state.borrow().is_playing_preview {
+                stop_preview_playback(&state, &play_trim_btn);
+                return;
+            }
+
+            let (info, cur_ts) = {
+                let st = state.borrow();
+                let Some(ref info) = st.media_info else {
+                    return;
+                };
+                (info.clone(), st.preview_time)
+            };
+
+            let trim_start = start_row.value().max(0.0);
+            let end_secs = end_row
+                .value()
+                .min(info.duration_secs)
+                .max(trim_start + 0.1);
             // Resume from current playhead if inside [trim_start, end_secs - 0.15], else start at trim_start
             let play_from = if cur_ts >= trim_start && cur_ts < end_secs - 0.15 {
                 cur_ts
@@ -1437,121 +1449,84 @@ fn build_ui(app: &adw::Application) {
                 trim_start
             };
             let include_subs = subtitle_row.is_active();
-            let stop_flag = Arc::new(AtomicBool::new(false));
+            let include_audio = audio_row.is_active();
+
             {
                 let mut st = state.borrow_mut();
                 st.is_playing_preview = true;
-                st.preview_stop_flag = Some(stop_flag.clone());
+                if let Some(ref mpv) = st.mpv_gl {
+                    mpv.play(play_from, end_secs, include_audio, include_subs);
+                }
             }
-            play_trim_btn.set_icon_name("media-playback-pause-symbolic");
-
-            enum PreviewMsg {
-                Frame(Vec<u8>, i32, i32, f64),
-                Done,
-            }
-            let (tx, rx) = mpsc::channel::<PreviewMsg>();
-            let stop_clone = stop_flag.clone();
-            std::thread::spawn(move || {
-                stream_preview_frames(
-                    &path,
-                    &info,
-                    play_from,
-                    end_secs,
-                    crop,
-                    include_subs,
-                    &stop_clone,
-                    |buf, w, h, ts| {
-                        let _ = tx.send(PreviewMsg::Frame(buf, w, h, ts));
-                    },
-                );
-                let _ = tx.send(PreviewMsg::Done);
-            });
-
-            let state = state.clone();
-            let play_trim_btn = play_trim_btn.clone();
-            let scrub_adj = scrub_adj.clone();
-            let crop_area = crop_area.clone();
-            let request_preview_frame = request_preview_frame.clone();
-
-            glib::timeout_add_local(Duration::from_millis(16), move || {
-                if !state.borrow().is_playing_preview {
-                    return glib::ControlFlow::Break;
-                }
-                let mut latest_frame: Option<(Vec<u8>, i32, i32, f64)> = None;
-                let mut done = false;
-                loop {
-                    match rx.try_recv() {
-                        Ok(PreviewMsg::Frame(buf, w, h, ts)) => {
-                            latest_frame = Some((buf, w, h, ts));
-                        }
-                        Ok(PreviewMsg::Done) => {
-                            done = true;
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            done = true;
-                            break;
-                        }
-                    }
-                }
-
-                if let Some((buf, w, h, ts)) = latest_frame {
-                    let stride = w * 4;
-                    if let Ok(surface) = cairo::ImageSurface::create_for_data(
-                        buf,
-                        cairo::Format::ARgb32,
-                        w,
-                        h,
-                        stride,
-                    ) {
-                        let mut st = state.borrow_mut();
-                        st.crop.surface = Some(surface);
-                        st.crop.frame_size = (w, h);
-                        st.suppress_trim_sync = true;
-                        st.preview_time = ts;
-                    }
-                    scrub_adj.set_value(ts);
-                    state.borrow_mut().suppress_trim_sync = false;
-                    crop_area.queue_draw();
-                }
-
-                if done {
-                    let restore_ts = state.borrow().preview_time;
-                    stop_preview_playback(&state, &play_trim_btn);
-                    request_preview_frame(restore_ts);
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
-                }
-            });
+            play_trim_btn.set_icon_name("fluent-pause-symbolic");
         });
     }
 
-    // Crop mode toggle button
+    // Separate Crop Editor window button
     {
         let state = state.clone();
-        let crop_area = crop_area.clone();
+        let window = window.clone();
+        let crop_bar = crop_bar.clone();
+        let play_trim_btn = play_trim_btn.clone();
+        let refresh_crop_label = Rc::new(refresh_crop_label.clone());
+        let refresh_estimates = Rc::new(refresh_estimates.clone());
+        crop_btn.connect_clicked(move |_| {
+            if state.borrow().is_playing_preview {
+                stop_preview_playback(&state, &play_trim_btn);
+            }
+
+            let (path, src_w, src_h, cur_ts, initial_norm) = {
+                let st = state.borrow();
+                let Some(ref path) = st.input_path else {
+                    return;
+                };
+                let Some(ref info) = st.media_info else {
+                    return;
+                };
+                (
+                    path.clone(),
+                    info.width,
+                    info.height,
+                    st.preview_time,
+                    st.crop.norm,
+                )
+            };
+
+            ui::crop_dialog::show_crop_dialog(
+                &window,
+                &state,
+                &crop_bar,
+                ui::crop_dialog::CropDialogConfig {
+                    path,
+                    src_w,
+                    src_h,
+                    cur_ts,
+                    initial_norm,
+                    refresh_crop_label: refresh_crop_label.clone(),
+                    refresh_estimates: refresh_estimates.clone(),
+                },
+            );
+        });
+    }
+
+    // Reset Crop button on main window
+    {
+        let state = state.clone();
         let crop_bar = crop_bar.clone();
         let refresh_crop_label = refresh_crop_label.clone();
-        crop_toggle_btn.connect_toggled(move |btn| {
-            let active = btn.is_active();
-            state.borrow_mut().crop.enabled = active;
-            crop_bar.set_visible(active);
-            crop_area.queue_draw();
-            refresh_crop_label();
-        });
-    }
-
-    // Reset Crop button
-    {
-        let state = state.clone();
-        let crop_area = crop_area.clone();
-        let refresh_crop_label = refresh_crop_label.clone();
+        let refresh_estimates = refresh_estimates.clone();
         reset_crop_btn.connect_clicked(move |_| {
-            state.borrow_mut().crop.norm = (0.0, 0.0, 1.0, 1.0);
-            crop_area.queue_draw();
+            {
+                let mut st = state.borrow_mut();
+                st.crop.enabled = false;
+                st.crop.norm = (0.0, 0.0, 1.0, 1.0);
+                if let Some(ref mpv) = st.mpv_gl {
+                    mpv.set_crop(None);
+                }
+            }
+            crop_bar.set_visible(false);
             refresh_crop_label();
+            refresh_estimates();
         });
     }
 
@@ -1597,11 +1572,11 @@ fn build_ui(app: &adw::Application) {
     {
         let load_input_file = load_input_file.clone();
         drop_target.connect_drop(move |_target, value, _x, _y| {
-            if let Ok(file) = value.get::<gio::File>() {
-                if let Some(path) = file.path() {
-                    load_input_file(path);
-                    return true;
-                }
+            if let Ok(file) = value.get::<gio::File>()
+                && let Some(path) = file.path()
+            {
+                load_input_file(path);
+                return true;
             }
             false
         });
@@ -1626,10 +1601,10 @@ fn build_ui(app: &adw::Application) {
 
             let load_input_file = load_input_file.clone();
             dialog.open(Some(&window), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(path) = file.path() {
-                        load_input_file(path);
-                    }
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    load_input_file(path);
                 }
             });
         }
@@ -1661,7 +1636,7 @@ fn build_ui(app: &adw::Application) {
                     .modal(true)
                     .program_name("Yotsuba")
                     .version("0.1.0")
-                    .comments("GTK WebM & MP4 converter with two-pass FFmpeg encoding, live trimming, and interactive cropping.")
+                    .comments("WebM Converter For Bakas!")
                     .copyright("Copyright © 2026 Elliot")
                     .license_type(gtk::License::Gpl30)
                     .authors(["Elliot"]);
@@ -1671,7 +1646,10 @@ fn build_ui(app: &adw::Application) {
                     builder = builder.logo_icon_name(APP_ID);
                 }
                 let about = builder.build();
-                about.add_credit_section("Powered by", &["FFmpeg", "GTK4", "Libadwaita", "MediaInfo"]);
+                about.add_credit_section(
+                    "Powered by",
+                    &["Rust", "FFmpeg", "libmpv", "GTK4", "Libadwaita"],
+                );
                 about.present();
             }
         });
@@ -1687,7 +1665,7 @@ fn build_ui(app: &adw::Application) {
         window.add_action(&action_quit);
     }
 
-    // MediaInfo dialog button
+    // Audio and Video Properties dialog button (Nautilus-style)
     {
         let state = state.clone();
         let window = window.clone();
@@ -1696,39 +1674,9 @@ fn build_ui(app: &adw::Application) {
                 let st = state.borrow();
                 (st.input_path.clone(), st.media_info.clone())
             };
-            let Some(path) = path else { return };
-            let report = build_mediainfo_text(&path, info.as_ref());
-
-            let tv = gtk::TextView::builder()
-                .editable(false)
-                .cursor_visible(false)
-                .monospace(true)
-                .wrap_mode(gtk::WrapMode::WordChar)
-                .top_margin(12)
-                .bottom_margin(12)
-                .left_margin(14)
-                .right_margin(14)
-                .build();
-            tv.buffer().set_text(&report);
-
-            let scroll = gtk::ScrolledWindow::builder()
-                .child(&tv)
-                .min_content_width(520)
-                .min_content_height(380)
-                .vexpand(true)
-                .build();
-
-            let toolbar = adw::ToolbarView::new();
-            toolbar.add_top_bar(&adw::HeaderBar::new());
-            toolbar.set_content(Some(&scroll));
-
-            let dlg = adw::Dialog::builder()
-                .title("MediaInfo")
-                .content_width(580)
-                .content_height(460)
-                .child(&toolbar)
-                .build();
-            dlg.present(Some(&window));
+            let Some(_path) = path else { return };
+            let Some(m) = info else { return };
+            ui::mediainfo_dialog::show_mediainfo_dialog(&window, &m);
         });
     }
 
@@ -1750,9 +1698,7 @@ fn build_ui(app: &adw::Application) {
         let window = window.clone();
         view_output_btn.connect_clicked(move |_| {
             if let Some(ref path) = state.borrow().last_output_path {
-                let file = gio::File::for_path(path);
-                let launcher = gtk::FileLauncher::new(Some(&file));
-                launcher.launch(Some(&window), gio::Cancellable::NONE, |_| {});
+                launch_file(&window, path);
             }
         });
     }
@@ -1780,13 +1726,13 @@ fn build_ui(app: &adw::Application) {
             let state = state.clone();
             let output_row = output_row.clone();
             dialog.save(Some(&window), gio::Cancellable::NONE, move |res| {
-                if let Ok(file) = res {
-                    if let Some(path) = file.path() {
-                        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                            output_row.set_subtitle(&shorten_filename(name, 26));
-                        }
-                        state.borrow_mut().output_path = Some(path);
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        output_row.set_subtitle(&shorten_filename(name, 26));
                     }
+                    state.borrow_mut().output_path = Some(path);
                 }
             });
         });
@@ -1804,6 +1750,21 @@ fn build_ui(app: &adw::Application) {
     {
         let refresh_estimates = refresh_estimates.clone();
         codec_row.connect_selected_notify(move |_| refresh_estimates());
+    }
+    {
+        let state = state.clone();
+        brightness_row.connect_value_notify(move |row| {
+            let val = row.value();
+            if let Some(ref mpv) = state.borrow().mpv_gl {
+                mpv.set_brightness(val);
+            }
+        });
+    }
+    {
+        let brightness_row = brightness_row.clone();
+        reset_brightness_btn.connect_clicked(move |_| {
+            brightness_row.set_value(0.0);
+        });
     }
     {
         let state = state.clone();
@@ -1849,6 +1810,7 @@ fn build_ui(app: &adw::Application) {
         let subtitle_row = subtitle_row.clone();
         let two_pass_row = two_pass_row.clone();
         let extra_quality_row = extra_quality_row.clone();
+        let brightness_row = brightness_row.clone();
         let res_row = res_row.clone();
         let start_row = start_row.clone();
         let end_row = end_row.clone();
@@ -1856,6 +1818,8 @@ fn build_ui(app: &adw::Application) {
         let cancel_btn = cancel_btn.clone();
         let open_btn = open_btn.clone();
         let save_as_btn = save_as_btn.clone();
+        let view_output_btn = view_output_btn.clone();
+        let copy_error_btn = copy_error_btn.clone();
         let play_trim_btn = play_trim_btn.clone();
         let progress_bar = progress_bar.clone();
         let progress_box = progress_box.clone();
@@ -1892,7 +1856,7 @@ fn build_ui(app: &adw::Application) {
 
             let opts = EncodeOptions {
                 input_path,
-                output_path,
+                output_path: output_path.clone(),
                 codec,
                 target_size_mb: size_row.value(),
                 include_audio: audio_row.is_active(),
@@ -1900,124 +1864,192 @@ fn build_ui(app: &adw::Application) {
                 two_pass: two_pass_row.is_active(),
                 extra_quality: extra_quality_row.is_active(),
                 max_resolution,
-                start_secs: if start_val > 0.05 { Some(start_val) } else { None },
+                start_secs: if start_val > 0.05 {
+                    Some(start_val)
+                } else {
+                    None
+                },
                 end_secs: if end_val < info.duration_secs - 0.05 {
                     Some(end_val)
                 } else {
                     None
                 },
                 crop,
+                brightness: brightness_row.value(),
             };
 
-            let cancel_flag = Arc::new(AtomicBool::new(false));
-            {
-                let mut st = state.borrow_mut();
-                st.is_encoding = true;
-                st.cancel_flag = Some(cancel_flag.clone());
-            }
-
-            convert_btn.set_sensitive(false);
-            open_btn.set_sensitive(false);
-            save_as_btn.set_sensitive(false);
-            cancel_btn.set_visible(true);
-            progress_box.set_visible(true);
-            progress_bar.set_fraction(0.0);
-            status_label.set_label("Starting conversion...");
-
-            let (tx, rx) = mpsc::channel::<EncodeProgress>();
-            std::thread::spawn(move || {
-                run_encode(&opts, &info, cancel_flag, |prog| {
-                    let _ = tx.send(prog);
-                });
-            });
-
-            let state = state.clone();
-            let convert_btn = convert_btn.clone();
-            let cancel_btn = cancel_btn.clone();
-            let open_btn = open_btn.clone();
-            let save_as_btn = save_as_btn.clone();
-            let view_output_btn = view_output_btn.clone();
-            let copy_error_btn = copy_error_btn.clone();
-            let progress_bar = progress_bar.clone();
-            let status_label = status_label.clone();
-            let toast_overlay = toast_overlay.clone();
-            let window = window.clone();
-
-            view_output_btn.set_visible(false);
-            copy_error_btn.set_visible(false);
-
-            glib::timeout_add_local(Duration::from_millis(50), move || {
-                let mut finished = false;
-                while let Ok(msg) = rx.try_recv() {
-                    match msg {
-                        EncodeProgress::Stage { fraction, message } => {
-                            progress_bar.set_fraction(fraction);
-                            status_label.set_label(&message);
-                        }
-                        EncodeProgress::Finished {
-                            output_path,
-                            final_size_bytes,
-                            target_size_bytes,
-                        } => {
-                            progress_bar.set_fraction(1.0);
-                            let final_mb = final_size_bytes as f64 / (1024.0 * 1024.0);
-                            let within = if final_size_bytes <= target_size_bytes {
-                                "within limit"
-                            } else {
-                                "slightly over limit"
-                            };
-                            let fname = output_path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("output");
-                            status_label.set_label(&format!(
-                                "Done: {fname} ({final_mb:.2} MB, {within})"
-                            ));
-                            state.borrow_mut().last_output_path = Some(output_path.clone());
-                            view_output_btn.set_visible(true);
-
-                            let toast = adw::Toast::builder()
-                                .title(&format!("Saved {fname} ({final_mb:.2} MB)"))
-                                .button_label("Open")
-                                .build();
-                            let open_path = output_path.clone();
-                            let win_clone = window.clone();
-                            toast.connect_button_clicked(move |_| {
-                                let file = gio::File::for_path(&open_path);
-                                let launcher = gtk::FileLauncher::new(Some(&file));
-                                launcher.launch(Some(&win_clone), gio::Cancellable::NONE, |_| {});
-                            });
-                            toast_overlay.add_toast(toast);
-                            finished = true;
-                        }
-                        EncodeProgress::Error(err) => {
-                            status_label.set_label(&format!("Error: {err}"));
-                            copy_error_btn.set_visible(true);
-                            toast_overlay.add_toast(adw::Toast::new("Conversion failed"));
-                            finished = true;
-                        }
-                        EncodeProgress::Cancelled => {
-                            progress_bar.set_fraction(0.0);
-                            status_label.set_label("Cancelled");
-                            toast_overlay.add_toast(adw::Toast::new("Conversion cancelled"));
-                            finished = true;
+            let begin_encode = {
+                let state = state.clone();
+                let convert_btn = convert_btn.clone();
+                let cancel_btn = cancel_btn.clone();
+                let open_btn = open_btn.clone();
+                let save_as_btn = save_as_btn.clone();
+                let view_output_btn = view_output_btn.clone();
+                let copy_error_btn = copy_error_btn.clone();
+                let progress_bar = progress_bar.clone();
+                let progress_box = progress_box.clone();
+                let status_label = status_label.clone();
+                let toast_overlay = toast_overlay.clone();
+                let window = window.clone();
+                move |opts: EncodeOptions, info: MediaInfo| {
+                    let cancel_flag = Arc::new(AtomicBool::new(false));
+                    {
+                        let mut st = state.borrow_mut();
+                        st.is_encoding = true;
+                        st.cancel_flag = Some(cancel_flag.clone());
+                        st.encode_log.clear();
+                        if let Some(ref buf) = st.log_buffer {
+                            buf.set_text("");
                         }
                     }
-                }
 
-                if finished {
-                    let mut st = state.borrow_mut();
-                    st.is_encoding = false;
-                    st.cancel_flag = None;
-                    convert_btn.set_sensitive(true);
-                    open_btn.set_sensitive(true);
-                    save_as_btn.set_sensitive(true);
-                    cancel_btn.set_visible(false);
-                    glib::ControlFlow::Break
-                } else {
-                    glib::ControlFlow::Continue
+                    convert_btn.set_sensitive(false);
+                    open_btn.set_sensitive(false);
+                    save_as_btn.set_sensitive(false);
+                    cancel_btn.set_visible(true);
+                    progress_box.set_visible(true);
+                    progress_bar.set_fraction(0.0);
+                    status_label.set_label("Starting conversion...");
+
+                    let (tx, rx) = mpsc::channel::<EncodeProgress>();
+                    std::thread::spawn(move || {
+                        run_encode(&opts, &info, cancel_flag, |prog| {
+                            let _ = tx.send(prog);
+                        });
+                    });
+
+                    let state = state.clone();
+                    let convert_btn = convert_btn.clone();
+                    let cancel_btn = cancel_btn.clone();
+                    let open_btn = open_btn.clone();
+                    let save_as_btn = save_as_btn.clone();
+                    let view_output_btn = view_output_btn.clone();
+                    let copy_error_btn = copy_error_btn.clone();
+                    let progress_bar = progress_bar.clone();
+                    let status_label = status_label.clone();
+                    let toast_overlay = toast_overlay.clone();
+                    let window = window.clone();
+
+                    view_output_btn.set_visible(false);
+                    copy_error_btn.set_visible(false);
+
+                    glib::timeout_add_local(Duration::from_millis(50), move || {
+                        let mut finished = false;
+                        while let Ok(msg) = rx.try_recv() {
+                            match msg {
+                                EncodeProgress::Stage { fraction, message } => {
+                                    progress_bar.set_fraction(fraction);
+                                    status_label.set_label(&message);
+                                }
+                                EncodeProgress::Log(line) => {
+                                    let mut st = state.borrow_mut();
+                                    st.encode_log.push_str(&line);
+                                    st.encode_log.push('\n');
+                                    if let Some(ref buf) = st.log_buffer {
+                                        let mut end = buf.end_iter();
+                                        buf.insert(&mut end, &line);
+                                        buf.insert(&mut end, "\n");
+                                    }
+                                }
+                                EncodeProgress::Finished {
+                                    output_path,
+                                    final_size_bytes,
+                                    target_size_bytes,
+                                } => {
+                                    progress_bar.set_fraction(1.0);
+                                    let final_mb = final_size_bytes as f64 / (1024.0 * 1024.0);
+                                    let within = if final_size_bytes <= target_size_bytes {
+                                        "within limit"
+                                    } else {
+                                        "slightly over limit"
+                                    };
+                                    let fname = output_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("output");
+                                    status_label.set_label(&format!(
+                                        "Done: {fname} ({final_mb:.2} MB, {within})"
+                                    ));
+                                    state.borrow_mut().last_output_path = Some(output_path.clone());
+                                    view_output_btn.set_visible(true);
+
+                                    let toast = adw::Toast::builder()
+                                        .title(format!("Saved {fname} ({final_mb:.2} MB)"))
+                                        .button_label("Open")
+                                        .build();
+                                    let open_path = output_path.clone();
+                                    let win_clone = window.clone();
+                                    toast.connect_button_clicked(move |_| {
+                                        launch_file(&win_clone, &open_path);
+                                    });
+                                    toast_overlay.add_toast(toast);
+                                    finished = true;
+                                }
+                                EncodeProgress::Error(err) => {
+                                    status_label.set_label(&format!("Error: {err}"));
+                                    copy_error_btn.set_visible(true);
+                                    toast_overlay.add_toast(adw::Toast::new("Conversion failed"));
+                                    finished = true;
+                                }
+                                EncodeProgress::Cancelled => {
+                                    progress_bar.set_fraction(0.0);
+                                    status_label.set_label("Cancelled");
+                                    toast_overlay
+                                        .add_toast(adw::Toast::new("Conversion cancelled"));
+                                    finished = true;
+                                }
+                            }
+                        }
+
+                        if finished {
+                            let mut st = state.borrow_mut();
+                            st.is_encoding = false;
+                            st.cancel_flag = None;
+                            convert_btn.set_sensitive(true);
+                            open_btn.set_sensitive(true);
+                            save_as_btn.set_sensitive(true);
+                            cancel_btn.set_visible(false);
+                            glib::ControlFlow::Break
+                        } else {
+                            glib::ControlFlow::Continue
+                        }
+                    });
                 }
-            });
+            };
+
+            if output_path.exists() {
+                let fname = output_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("output");
+                let dlg = adw::AlertDialog::builder()
+                    .heading("Replace Existing File?")
+                    .body(format!(
+                        "A file named \"{fname}\" already exists. Do you want to replace it?"
+                    ))
+                    .close_response("cancel")
+                    .default_response("cancel")
+                    .build();
+                dlg.add_responses(&[("cancel", "Cancel"), ("replace", "Replace")]);
+                dlg.set_response_appearance("replace", adw::ResponseAppearance::Destructive);
+                dlg.choose(&window, gio::Cancellable::NONE, move |resp| {
+                    if resp == "replace" {
+                        begin_encode(opts, info);
+                    }
+                });
+            } else {
+                begin_encode(opts, info);
+            }
+        });
+    }
+
+    // View Encoding Log window (real-time and post-encode)
+    {
+        let state = state.clone();
+        let window = window.clone();
+        let toast_overlay = toast_overlay.clone();
+        log_btn.connect_clicked(move |_| {
+            ui::log_dialog::show_log_dialog(&window, &toast_overlay, &state);
         });
     }
 
@@ -2027,80 +2059,41 @@ fn build_ui(app: &adw::Application) {
 fn stop_preview_playback(state: &Rc<RefCell<AppState>>, play_trim_btn: &gtk::Button) {
     let mut st = state.borrow_mut();
     if st.is_playing_preview {
-        if let Some(ref flag) = st.preview_stop_flag {
-            flag.store(true, Ordering::Relaxed);
+        if let Some(ref mpv) = st.mpv_gl {
+            mpv.pause();
         }
         st.is_playing_preview = false;
-        st.preview_stop_flag = None;
         drop(st);
-        play_trim_btn.set_icon_name("media-playback-start-symbolic");
+        play_trim_btn.set_icon_name("fluent-play-symbolic");
     }
 }
 
-fn start_frame_fetch(state: Rc<RefCell<AppState>>, crop_area: gtk::DrawingArea, ts: f64) {
-    let path = {
-        let mut st = state.borrow_mut();
-        if st.frame_in_flight {
-            st.pending_preview_ts = Some(ts);
-            return;
-        }
-        let Some(p) = st.input_path.clone() else {
-            return;
-        };
-        st.frame_in_flight = true;
-        st.pending_preview_ts = None;
-        p
-    };
-
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, String>>();
-    std::thread::spawn(move || {
-        let _ = tx.send(extract_frame_jpeg(&path, ts));
-    });
-
-    glib::timeout_add_local(Duration::from_millis(16), move || match rx.try_recv() {
-        Ok(res) => {
-            if let Ok(bytes) = res {
-                if let Ok(tex) = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
-                    let w = tex.width();
-                    let h = tex.height();
-                    let stride = (w as usize) * 4;
-                    let mut buf = vec![0u8; stride * (h as usize)];
-                    tex.download(&mut buf, stride);
-                    if let Ok(surface) = cairo::ImageSurface::create_for_data(
-                        buf,
-                        cairo::Format::ARgb32,
-                        w,
-                        h,
-                        stride as i32,
-                    ) {
-                        let mut st = state.borrow_mut();
-                        if !st.is_playing_preview {
-                            st.crop.surface = Some(surface);
-                            st.crop.frame_size = (w, h);
-                        }
-                    }
-                    crop_area.queue_draw();
-                }
-            }
-            let next_ts = {
-                let mut st = state.borrow_mut();
-                st.frame_in_flight = false;
-                st.pending_preview_ts.take()
-            };
-            if let Some(next) = next_ts {
-                start_frame_fetch(state.clone(), crop_area.clone(), next);
-            }
-            glib::ControlFlow::Break
-        }
-        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(mpsc::TryRecvError::Disconnected) => {
-            state.borrow_mut().frame_in_flight = false;
-            glib::ControlFlow::Break
-        }
-    });
+pub(crate) fn compute_crop_rect(st: &AppState) -> Option<CropRect> {
+    if !st.crop.enabled {
+        return None;
+    }
+    let info = st.media_info.as_ref()?;
+    let (x0, y0, x1, y1) = st.crop.norm;
+    if x0 <= 0.005 && y0 <= 0.005 && x1 >= 0.995 && y1 >= 0.995 {
+        return None;
+    }
+    let x = ((x0 * info.width as f64).round() as u32).min(info.width.saturating_sub(2));
+    let y = ((y0 * info.height as f64).round() as u32).min(info.height.saturating_sub(2));
+    let w = (((x1 - x0) * info.width as f64).round() as u32)
+        .max(16)
+        .min(info.width - x);
+    let h = (((y1 - y0) * info.height as f64).round() as u32)
+        .max(16)
+        .min(info.height - y);
+    Some(CropRect {
+        x: (x / 2) * 2,
+        y: (y / 2) * 2,
+        width: ((w / 2) * 2).max(16),
+        height: ((h / 2) * 2).max(16),
+    })
 }
 
-fn fit_rect(dst_w: f64, dst_h: f64, src_w: f64, src_h: f64) -> (f64, f64, f64, f64) {
+pub(crate) fn fit_rect(dst_w: f64, dst_h: f64, src_w: f64, src_h: f64) -> (f64, f64, f64, f64) {
     let scale = (dst_w / src_w).min(dst_h / src_h);
     let rw = src_w * scale;
     let rh = src_h * scale;
@@ -2109,31 +2102,105 @@ fn fit_rect(dst_w: f64, dst_h: f64, src_w: f64, src_h: f64) -> (f64, f64, f64, f
     (rx, ry, rw, rh)
 }
 
-fn build_mediainfo_text(path: &Path, info: Option<&MediaInfo>) -> String {
-    if let Ok(out) = std::process::Command::new("mediainfo").arg(path).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !text.is_empty() {
-                return text;
-            }
-        }
-    }
-    if let Some(m) = info {
-        let size_mb = m.file_size_bytes as f64 / (1024.0 * 1024.0);
-        format!(
-            "General\nComplete name : {}\nFile size     : {:.2} MiB\nDuration      : {:.2} s\n\nVideo\nFormat        : {}\nWidth         : {} pixels\nHeight        : {} pixels\nFrame rate    : {:.3} FPS\n\nAudio\nPresent       : {}\n\nText\nSubtitles     : {}\n",
-            path.display(),
-            size_mb,
-            m.duration_secs,
-            m.video_codec,
-            m.width,
-            m.height,
-            m.fps,
-            if m.has_audio { "Yes" } else { "No" },
-            if m.has_subtitles { "Yes" } else { "No" },
-        )
+pub(crate) fn format_timestamp(secs: f64, show_centis: bool) -> String {
+    let clamped = secs.max(0.0);
+    let total_centis = (clamped * 100.0).round() as u64;
+    let total_secs = if show_centis {
+        total_centis / 100
     } else {
-        format!("No media info available for {}", path.display())
+        clamped.round() as u64
+    };
+    let centis = total_centis % 100;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let rem_secs = total_secs % 60;
+
+    if hours > 0 {
+        if show_centis {
+            format!("{hours}:{mins:02}:{rem_secs:02}.{centis:02}")
+        } else {
+            format!("{hours}:{mins:02}:{rem_secs:02}")
+        }
+    } else if show_centis {
+        format!("{mins}:{rem_secs:02}.{centis:02}")
+    } else {
+        format!("{mins}:{rem_secs:02}")
+    }
+}
+
+pub(crate) fn format_duration_words(secs: f64) -> String {
+    let total = secs.round() as u64;
+    if total == 0 {
+        return format!("{secs:.1} seconds");
+    }
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let rem_secs = total % 60;
+
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(if hours == 1 {
+            "1 hour".to_string()
+        } else {
+            format!("{hours} hours")
+        });
+    }
+    if mins > 0 {
+        parts.push(if mins == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{mins} minutes")
+        });
+    }
+    if rem_secs > 0 || parts.is_empty() {
+        parts.push(if rem_secs == 1 {
+            "1 second".to_string()
+        } else {
+            format!("{rem_secs} seconds")
+        });
+    }
+    parts.join(" ")
+}
+
+pub(crate) fn friendly_video_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "vp9" => "VP9".to_string(),
+        "vp8" => "VP8".to_string(),
+        "h264" | "avc" => "H.264".to_string(),
+        "hevc" | "h265" => "H.265 (HEVC)".to_string(),
+        "av1" => "AV1".to_string(),
+        "mpeg4" => "MPEG-4".to_string(),
+        "mpeg2video" => "MPEG-2".to_string(),
+        "prores" => "Apple ProRes".to_string(),
+        "theora" => "Theora".to_string(),
+        other => other.to_uppercase(),
+    }
+}
+
+pub(crate) fn friendly_audio_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "opus" => "Opus".to_string(),
+        "vorbis" => "Vorbis".to_string(),
+        "aac" => "AAC".to_string(),
+        "mp3" => "MP3".to_string(),
+        "flac" => "FLAC".to_string(),
+        "ac3" => "AC-3".to_string(),
+        "eac3" => "E-AC-3".to_string(),
+        other if other.starts_with("pcm_") => "PCM".to_string(),
+        other => other.to_uppercase(),
+    }
+}
+
+pub(crate) fn friendly_channels(channels: u32, layout: Option<&str>) -> String {
+    match channels {
+        1 => "Mono".to_string(),
+        2 => "Stereo".to_string(),
+        6 => "5.1 Surround".to_string(),
+        8 => "7.1 Surround".to_string(),
+        _ => match layout {
+            Some(l) if !l.is_empty() => format!("{channels} channels ({l})"),
+            _ => format!("{channels} channels"),
+        },
     }
 }
 
@@ -2155,5 +2222,10 @@ fn make_default_output_path(input: &Path, ext: &str) -> PathBuf {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    parent.join(format!("{stem}_4chan.{ext}"))
+    let candidate = parent.join(format!("{stem}.{ext}"));
+    if candidate == input {
+        parent.join(format!("{stem}_out.{ext}"))
+    } else {
+        candidate
+    }
 }

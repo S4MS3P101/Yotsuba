@@ -2,7 +2,7 @@
 name = "yotsuba-webm-converter"
 version = "0.1.0"
 edition = "2024"
-description = "A sleek GTK WebM & MP4 converter with two-pass encoding, live trimming, and cropping"
+description = "WebM Converter For Bakas!"
 
 [dependencies]
 gtk4 = { version = "0.9", package = "gtk4", features = ["v4_12"] }
