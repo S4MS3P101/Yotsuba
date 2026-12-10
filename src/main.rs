@@ -236,6 +236,7 @@ fn build_ui(app: &adw::Application) {
     let menu_model = gio::Menu::new();
     menu_model.append(Some("Open Video…"), Some("win.open"));
     let app_section = gio::Menu::new();
+    app_section.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
     app_section.append(Some("About Yotsuba"), Some("win.about"));
     app_section.append(Some("Quit"), Some("win.quit"));
     menu_model.append_section(None, &app_section);
@@ -691,14 +692,15 @@ fn build_ui(app: &adw::Application) {
     controls_row.set_center_widget(Some(&center_controls));
     controls_row.set_end_widget(Some(&end_controls));
 
-    // Kdenlive-style timeline scrubber
+    // Timeline scrubber
     let scrub_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(4)
         .build();
     let scrub_adj = gtk::Adjustment::new(0.0, 0.0, 1.0, 0.1, 1.0, 0.0);
-    let timeline_overlay =
-        ui::timeline_scrubber::build_kdenlive_scrubber(&state, &scrub_adj, &start_adj, &end_adj);
+    let timeline_scrubber =
+        ui::timeline_scrubber::build_timeline_scrubber(&state, &scrub_adj, &start_adj, &end_adj);
+    let timeline_overlay = timeline_scrubber.widget.clone();
 
     let time_label = gtk::Label::builder()
         .label("0:00.00 / 0:00")
@@ -1531,6 +1533,15 @@ fn build_ui(app: &adw::Application) {
         action_open.connect_activate(move |_, _| open_file_dialog());
         window.add_action(&action_open);
 
+        let action_shortcuts = gio::SimpleAction::new("shortcuts", None);
+        let win_weak = window.downgrade();
+        action_shortcuts.connect_activate(move |_, _| {
+            if let Some(win) = win_weak.upgrade() {
+                ui::shortcuts_dialog::show_shortcuts_dialog(&win);
+            }
+        });
+        window.add_action(&action_shortcuts);
+
         let action_about = gio::SimpleAction::new("about", None);
         let win_weak = window.downgrade();
         let logo_tex = logo_texture.clone();
@@ -1956,6 +1967,92 @@ fn build_ui(app: &adw::Application) {
         log_btn.connect_clicked(move |_| {
             ui::log_dialog::show_log_dialog(&window, &toast_overlay, &state);
         });
+    }
+
+    // Global keyboard shortcuts for workspace controls & timeline zoom reset
+    {
+        let key_ctrl = gtk::EventControllerKey::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        let win_weak = window.downgrade();
+        let root_stack = root_stack.clone();
+        let play_trim_btn = play_trim_btn.clone();
+        let jump_start_btn = jump_start_btn.clone();
+        let jump_end_btn = jump_end_btn.clone();
+        let seek_back_1s_btn = seek_back_1s_btn.clone();
+        let seek_fwd_1s_btn = seek_fwd_1s_btn.clone();
+        let step_back_1f_btn = step_back_1f_btn.clone();
+        let step_fwd_1f_btn = step_fwd_1f_btn.clone();
+        let set_start_btn = set_start_btn.clone();
+        let set_end_btn = set_end_btn.clone();
+        let reset_trim_btn = reset_trim_btn.clone();
+        let crop_btn = crop_btn.clone();
+        let mediainfo_btn = mediainfo_btn.clone();
+        let preview_pill_btn = preview_pill_btn.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let Some(win) = win_weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+
+            if ctrl && key == gdk::Key::question {
+                ui::shortcuts_dialog::show_shortcuts_dialog(&win);
+                return glib::Propagation::Stop;
+            }
+            if root_stack.visible_child_name().as_deref() != Some("workspace") {
+                return glib::Propagation::Proceed;
+            }
+            if ctrl && (key == gdk::Key::_0 || key == gdk::Key::KP_0) {
+                timeline_scrubber.reset_zoom();
+                return glib::Propagation::Stop;
+            }
+            if ctrl && (key == gdk::Key::plus || key == gdk::Key::KP_Add) {
+                timeline_scrubber.zoom_by(1.25);
+                return glib::Propagation::Stop;
+            }
+            if ctrl
+                && (key == gdk::Key::minus
+                    || key == gdk::Key::underscore
+                    || key == gdk::Key::KP_Subtract)
+            {
+                timeline_scrubber.zoom_by(1.0 / 1.25);
+                return glib::Propagation::Stop;
+            }
+
+            let is_editable = gtk::prelude::RootExt::focus(&win)
+                .map(|w| w.is::<gtk::Editable>() || w.is::<gtk::Text>())
+                .unwrap_or(false);
+            if is_editable {
+                return glib::Propagation::Proceed;
+            }
+
+            if ctrl {
+                return glib::Propagation::Proceed;
+            }
+
+            match key {
+                gdk::Key::space | gdk::Key::k | gdk::Key::K => play_trim_btn.emit_clicked(),
+                gdk::Key::Left if shift => seek_back_1s_btn.emit_clicked(),
+                gdk::Key::Right if shift => seek_fwd_1s_btn.emit_clicked(),
+                gdk::Key::Left | gdk::Key::comma => step_back_1f_btn.emit_clicked(),
+                gdk::Key::Right | gdk::Key::period => step_fwd_1f_btn.emit_clicked(),
+                gdk::Key::j | gdk::Key::J => seek_back_1s_btn.emit_clicked(),
+                gdk::Key::l | gdk::Key::L => seek_fwd_1s_btn.emit_clicked(),
+                gdk::Key::i | gdk::Key::I => set_start_btn.emit_clicked(),
+                gdk::Key::o | gdk::Key::O => set_end_btn.emit_clicked(),
+                gdk::Key::Home | gdk::Key::bracketleft => jump_start_btn.emit_clicked(),
+                gdk::Key::End | gdk::Key::bracketright => jump_end_btn.emit_clicked(),
+                gdk::Key::r | gdk::Key::R => reset_trim_btn.emit_clicked(),
+                gdk::Key::c | gdk::Key::C => crop_btn.emit_clicked(),
+                gdk::Key::m | gdk::Key::M => mediainfo_btn.emit_clicked(),
+                gdk::Key::p | gdk::Key::P => preview_pill_btn.emit_clicked(),
+                gdk::Key::_0 | gdk::Key::KP_0 => timeline_scrubber.reset_zoom(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        window.add_controller(key_ctrl);
     }
 
     window.present();

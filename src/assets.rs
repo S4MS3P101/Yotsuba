@@ -139,7 +139,7 @@ pub fn load_css() {
         .bottom-bar {
             padding: 6px 16px 14px 16px;
         }
-        .kdenlive-scrubber {
+        .timeline-scrubber {
             background-color: @card_bg_color;
             border-radius: 6px;
             border: 1px solid alpha(@window_fg_color, 0.14);

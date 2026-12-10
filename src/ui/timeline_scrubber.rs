@@ -115,18 +115,34 @@ fn lookup_accent(area: &gtk::DrawingArea) -> (f64, f64, f64, f64) {
     (0.208, 0.518, 0.894, 1.0) // Adwaita Blue fallback (#3584e4)
 }
 
-pub fn build_kdenlive_scrubber(
+pub struct TimelineScrubber {
+    pub widget: gtk::DrawingArea,
+    reset_zoom_fn: Rc<dyn Fn()>,
+    zoom_by_fn: Rc<dyn Fn(f64)>,
+}
+
+impl TimelineScrubber {
+    pub fn reset_zoom(&self) {
+        (self.reset_zoom_fn)();
+    }
+
+    pub fn zoom_by(&self, factor: f64) {
+        (self.zoom_by_fn)(factor);
+    }
+}
+
+pub fn build_timeline_scrubber(
     state: &Rc<RefCell<AppState>>,
     scrub_adj: &gtk::Adjustment,
     start_adj: &gtk::Adjustment,
     end_adj: &gtk::Adjustment,
-) -> gtk::DrawingArea {
+) -> TimelineScrubber {
     let area = gtk::DrawingArea::builder()
         .hexpand(true)
         .height_request(TOTAL_HEIGHT)
         .overflow(gtk::Overflow::Hidden)
         .build();
-    area.add_css_class("kdenlive-scrubber");
+    area.add_css_class("timeline-scrubber");
     area.set_cursor_from_name(Some("pointer"));
 
     let view = Rc::new(RefCell::new(ScrubberViewState::default()));
@@ -554,5 +570,55 @@ pub fn build_kdenlive_scrubber(
     }
     area.add_controller(pan_drag);
 
-    area
+    let reset_zoom_fn: Rc<dyn Fn()> = {
+        let view = view.clone();
+        let area = area.clone();
+        Rc::new(move || {
+            let mut v = view.borrow_mut();
+            v.zoom = 1.0;
+            v.view_start = 0.0;
+            drop(v);
+            area.queue_draw();
+        })
+    };
+
+    let zoom_by_fn: Rc<dyn Fn(f64)> = {
+        let state = state.clone();
+        let view = view.clone();
+        let area = area.clone();
+        Rc::new(move |factor: f64| {
+            let (dur, fps, preview_ts) = {
+                let st = state.borrow();
+                let Some(ref info) = st.media_info else {
+                    return;
+                };
+                let fps = if info.fps.is_finite() && info.fps > 0.0 {
+                    info.fps
+                } else {
+                    30.0
+                };
+                (info.duration_secs.max(0.1), fps, st.preview_time)
+            };
+            let usable = (area.width() as f64 - RULER_PAD_X * 2.0).max(1.0);
+            let max_zoom = ((dur * fps * 18.0) / usable).max(32.0);
+            let mut v = view.borrow_mut();
+            let old_zoom = v.zoom.clamp(1.0, max_zoom);
+            let old_view_dur = (dur / old_zoom).min(dur).max(1.0 / fps);
+            let anchor_ts = preview_ts.clamp(0.0, dur);
+            let anchor_frac = ((anchor_ts - v.view_start) / old_view_dur).clamp(0.0, 1.0);
+            let new_zoom = (old_zoom * factor).clamp(1.0, max_zoom);
+            let new_view_dur = (dur / new_zoom).min(dur).max(1.0 / fps);
+            let max_start = (dur - new_view_dur).max(0.0);
+            v.zoom = new_zoom;
+            v.view_start = (anchor_ts - anchor_frac * new_view_dur).clamp(0.0, max_start);
+            drop(v);
+            area.queue_draw();
+        })
+    };
+
+    TimelineScrubber {
+        widget: area,
+        reset_zoom_fn,
+        zoom_by_fn,
+    }
 }
