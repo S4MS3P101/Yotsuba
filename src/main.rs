@@ -191,7 +191,6 @@ struct PlayerWidgets {
     crop_btn: gtk::Button,
     mediainfo_btn: gtk::Button,
     scrub_adj: gtk::Adjustment,
-    scrub_scale: gtk::Scale,
     timeline_overlay: gtk::DrawingArea,
     time_label: gtk::Label,
 }
@@ -692,34 +691,21 @@ fn build_ui(app: &adw::Application) {
     controls_row.set_center_widget(Some(&center_controls));
     controls_row.set_end_widget(Some(&end_controls));
 
-    // Scrubber with triangle Start/End markers & Start..Playhead blue progress
+    // Kdenlive-style timeline scrubber
     let scrub_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
+        .spacing(4)
         .build();
-    let scrub_overlay = gtk::Overlay::new();
     let scrub_adj = gtk::Adjustment::new(0.0, 0.0, 1.0, 0.1, 1.0, 0.0);
-    let scrub_scale = gtk::Scale::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .adjustment(&scrub_adj)
-        .hexpand(true)
-        .draw_value(false)
-        .css_classes(["timeline-scale"])
-        .build();
-    let timeline_overlay = gtk::DrawingArea::builder()
-        .can_target(false)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    scrub_overlay.set_child(Some(&scrub_scale));
-    scrub_overlay.add_overlay(&timeline_overlay);
+    let timeline_overlay =
+        ui::timeline_scrubber::build_kdenlive_scrubber(&state, &scrub_adj, &start_adj, &end_adj);
 
     let time_label = gtk::Label::builder()
         .label("0:00.00 / 0:00")
         .css_classes(["caption", "numeric", "dim-label"])
         .halign(gtk::Align::End)
         .build();
-    scrub_box.append(&scrub_overlay);
+    scrub_box.append(&timeline_overlay);
     scrub_box.append(&time_label);
 
     let player = PlayerWidgets {
@@ -739,7 +725,6 @@ fn build_ui(app: &adw::Application) {
         crop_btn,
         mediainfo_btn,
         scrub_adj,
-        scrub_scale,
         timeline_overlay,
         time_label,
     };
@@ -759,7 +744,6 @@ fn build_ui(app: &adw::Application) {
     let crop_btn = player.crop_btn.clone();
     let mediainfo_btn = player.mediainfo_btn.clone();
     let scrub_adj = player.scrub_adj.clone();
-    let scrub_scale = player.scrub_scale.clone();
     let timeline_overlay = player.timeline_overlay.clone();
     let time_label = player.time_label.clone();
 
@@ -994,74 +978,6 @@ fn build_ui(app: &adw::Application) {
         });
     }
 
-    // Draw Adobe-style In/Out flag markers & [Start .. Playhead] blue progress on the timeline
-    {
-        let state = state.clone();
-        let start_row = start_row.clone();
-        let end_row = end_row.clone();
-        timeline_overlay.set_draw_func(move |_area, cr, width, height| {
-            let st = state.borrow();
-            let Some(ref info) = st.media_info else {
-                return;
-            };
-            let w = width as f64;
-            let h = height as f64;
-            let pad = 11.0;
-            let usable = (w - pad * 2.0).max(1.0);
-            let dur = info.duration_secs.max(0.1);
-
-            let s_val = start_row.value().clamp(0.0, dur);
-            let e_val = end_row.value().clamp(s_val, dur);
-            let p_val = st.preview_time.clamp(0.0, dur);
-
-            let sx = pad + (s_val / dur) * usable;
-            let ex = pad + (e_val / dur) * usable;
-            let px = pad + (p_val.clamp(s_val, e_val) / dur) * usable;
-            let mid_y = h * 0.5;
-
-            // Selected [Start .. End] subtle range highlight
-            cr.set_source_rgba(0.208, 0.518, 0.894, 0.28);
-            cr.rectangle(sx, mid_y - 2.0, (ex - sx).max(0.0), 4.0);
-            let _ = cr.fill();
-
-            // Blue progress only from Start to current playhead (clamped within [Start, End])
-            if px > sx {
-                cr.set_source_rgba(0.208, 0.518, 0.894, 0.92);
-                cr.rectangle(sx, mid_y - 2.0, px - sx, 4.0);
-                let _ = cr.fill();
-            }
-
-            // Crisp downward triangle markers (▼) shown only when trimmed
-            let draw_triangle_marker = |x: f64| {
-                let tip_y = mid_y - 3.5;
-                let top_y = (tip_y - 6.0).max(1.0);
-                let half_w = 4.5;
-                cr.move_to(x - half_w, top_y);
-                cr.line_to(x + half_w, top_y);
-                cr.line_to(x, tip_y);
-                cr.close_path();
-                cr.set_source_rgba(0.208, 0.518, 0.894, 1.0);
-                let _ = cr.fill();
-            };
-
-            if s_val > 0.05 {
-                draw_triangle_marker(sx);
-            }
-            if e_val < dur - 0.05 {
-                draw_triangle_marker(ex);
-            }
-
-            // Solid playhead circle drawn on top of the bar
-            let knob_x = pad + (p_val / dur) * usable;
-            cr.arc(knob_x, mid_y, 8.5, 0.0, std::f64::consts::TAU);
-            cr.set_source_rgb(0.95, 0.95, 0.95);
-            let _ = cr.fill_preserve();
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.28);
-            cr.set_line_width(1.0);
-            let _ = cr.stroke();
-        });
-    }
-
     // Helper to refresh bitrate estimate, output filename, and timeline markers
     let refresh_estimates = {
         let state = state.clone();
@@ -1241,8 +1157,8 @@ fn build_ui(app: &adw::Application) {
         let timeline_overlay = timeline_overlay.clone();
         let request_preview_frame = request_preview_frame.clone();
         let last_time_label = RefCell::new(String::new());
-        scrub_scale.connect_value_changed(move |scale| {
-            let ts = scale.value();
+        scrub_adj.connect_value_changed(move |adj| {
+            let ts = adj.value();
             let (dur, suppress) = {
                 let mut st = state.borrow_mut();
                 st.preview_time = ts;
