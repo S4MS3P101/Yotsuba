@@ -759,6 +759,8 @@ unsafe fn create_offscreen_fbo(guard: &mut OffscreenEglGuard, width: c_int, heig
     }
 }
 
+const MPV_RENDER_UPDATE_FRAME: u64 = 1;
+
 unsafe fn setup_offscreen_mpv(
     guard: &mut OffscreenEglGuard,
     cfg: &MpvEncodeConfig<'_>,
@@ -857,7 +859,11 @@ unsafe fn setup_offscreen_mpv(
                     break;
                 }
             }
-            if loaded && update_flag.load(Ordering::Acquire) {
+            if loaded
+                && update_flag.load(Ordering::Acquire)
+                && get_time_pos(mpv).is_some()
+                && (mpv_render_context_update(rctx) & MPV_RENDER_UPDATE_FRAME) != 0
+            {
                 break;
             }
         }

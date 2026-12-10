@@ -609,8 +609,15 @@ fn build_filter_args(opts: &EncodeOptions, info: &MediaInfo, start: f64) -> Vec<
         vf_parts.push("scale=trunc(iw/2)*2:trunc(ih/2)*2".into());
     }
 
+    let mut sub_has_setpts = false;
     if opts.include_subtitles && info.has_subtitles {
-        vf_parts.push(build_subtitle_filter(&opts.input_path, start));
+        let sub_vf = build_subtitle_filter(&opts.input_path, start);
+        sub_has_setpts = sub_vf.contains("setpts=PTS-STARTPTS");
+        vf_parts.push(sub_vf);
+    }
+
+    if start > 0.0 && !sub_has_setpts {
+        vf_parts.push("setpts=PTS-STARTPTS".into());
     }
 
     if vf_parts.is_empty() {
@@ -740,22 +747,31 @@ fn build_video_codec_args(
     args
 }
 
-fn build_audio_args(codec: OutputCodec, with_audio: bool, audio_bps: u64) -> Vec<String> {
+fn build_audio_args(
+    codec: OutputCodec,
+    with_audio: bool,
+    audio_bps: u64,
+    start: f64,
+) -> Vec<String> {
     if with_audio {
         let acodec = match codec {
             OutputCodec::WebmVp8 => "libvorbis",
             OutputCodec::WebmVp9 => "libopus",
             OutputCodec::Mp4H264 => "aac",
         };
-        vec![
-            "-sn".into(),
+        let mut args = vec!["-sn".into()];
+        if start > 0.0 {
+            args.extend(["-af".into(), "asetpts=PTS-STARTPTS".into()]);
+        }
+        args.extend([
             "-c:a".into(),
             acodec.into(),
             "-ac".into(),
             "2".into(),
             "-b:a".into(),
             format!("{audio_bps}"),
-        ]
+        ]);
+        args
     } else {
         vec!["-sn".into(), "-an".into()]
     }
@@ -828,7 +844,7 @@ pub fn run_encode<F>(
     }
 
     let filter_args = build_filter_args(opts, info, start);
-    let audio_args = build_audio_args(opts.codec, with_audio, audio_bps);
+    let audio_args = build_audio_args(opts.codec, with_audio, audio_bps, start);
 
     let container_format = match opts.codec {
         OutputCodec::WebmVp8 | OutputCodec::WebmVp9 => "webm",
@@ -904,6 +920,7 @@ pub fn run_encode<F>(
                     let mut pass2_args =
                         build_video_codec_args(opts, info, video_bps, Some(2), &passlog_prefix);
                     pass2_args.extend(audio_args.clone());
+                    pass2_args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
                     if opts.codec == OutputCodec::Mp4H264 {
                         pass2_args.extend(["-movflags".into(), "+faststart".into()]);
                     }
@@ -941,6 +958,7 @@ pub fn run_encode<F>(
             let mut single_args =
                 build_video_codec_args(opts, info, video_bps, None, &passlog_prefix);
             single_args.extend(audio_args.clone());
+            single_args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
             if opts.codec == OutputCodec::Mp4H264 {
                 single_args.extend(["-movflags".into(), "+faststart".into()]);
             }
@@ -1049,6 +1067,7 @@ pub fn run_encode<F>(
             &passlog_prefix,
         ));
         args2.extend(audio_args);
+        args2.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
         if opts.codec == OutputCodec::Mp4H264 {
             args2.extend(["-movflags".into(), "+faststart".into()]);
         }
@@ -1088,6 +1107,7 @@ pub fn run_encode<F>(
             &passlog_prefix,
         ));
         args.extend(audio_args);
+        args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
         if opts.codec == OutputCodec::Mp4H264 {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
