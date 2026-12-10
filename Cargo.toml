@@ -9,3 +9,13 @@ gtk4 = { version = "0.9", package = "gtk4", features = ["v4_12"] }
 libadwaita = { version = "0.7", package = "libadwaita", features = ["v1_5"] }
 gio = "0.20"
 glib = "0.20"
+
+[package.metadata.deb]
+maintainer = "S4MS3P101"
+section = "video"
+depends = "$auto, ffmpeg"
+assets = [
+    ["target/release/yotsuba-webm-converter", "usr/bin/", "755"],
+    ["assets/yotsuba-icon.png", "usr/share/icons/hicolor/256x256/apps/io.github.yotsuba.Converter.png", "644"],
+    ["packaging/io.github.yotsuba.Converter.desktop", "usr/share/applications/io.github.yotsuba.Converter.desktop", "644"],
+]

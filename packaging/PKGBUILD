@@ -1,0 +1,22 @@
+pkgname=yotsuba-webm-converter
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="WebM Converter For Bakas!"
+arch=('x86_64')
+url="https://github.com/S4MS3P101/Yotsuba"
+license=('GPL-3.0-only')
+depends=('gtk4' 'libadwaita' 'ffmpeg' 'mpv' 'libglvnd')
+makedepends=('rust')
+options=('!debug')
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/yotsuba-webm-converter" "$pkgdir/usr/bin/yotsuba-webm-converter"
+  install -Dm644 "assets/yotsuba-icon.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/io.github.yotsuba.Converter.png"
+  install -Dm644 "packaging/io.github.yotsuba.Converter.desktop" "$pkgdir/usr/share/applications/io.github.yotsuba.Converter.desktop"
+}

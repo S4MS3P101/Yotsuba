@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Yotsuba
+Comment=WebM Converter For Bakas!
+Exec=yotsuba-webm-converter
+Icon=io.github.yotsuba.Converter
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupWMClass=io.github.yotsuba.Converter
