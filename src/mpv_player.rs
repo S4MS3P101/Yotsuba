@@ -157,8 +157,13 @@ impl MpvGlPlayer {
                     set_opt(mpv, "pause", "yes");
                     set_opt(mpv, "mute", "yes");
                     set_opt(mpv, "hwdec", "auto-safe");
+                    set_opt(mpv, "hwdec-codecs", "all");
                     set_opt(mpv, "vd-lavc-threads", "0");
                     set_opt(mpv, "vd-lavc-fast", "yes");
+                    set_opt(mpv, "vd-lavc-dr", "yes");
+                    set_opt(mpv, "sws-fast", "yes");
+                    set_opt(mpv, "deband", "no");
+                    set_opt(mpv, "interpolation", "no");
                     set_opt(mpv, "framedrop", "vo");
                     set_opt(mpv, "video-sync", "audio");
                     set_opt(mpv, "scale", "bilinear");

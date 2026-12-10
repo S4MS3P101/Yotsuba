@@ -1233,14 +1233,14 @@ fn build_ui(app: &adw::Application) {
         }
     };
 
-    // Scrubber change handler (fast keyframe seek during drag, exact seek 180ms after settle)
+    // Scrubber change handler (exact seek coalesced by pending_seek)
     {
         let state = state.clone();
         let time_label = time_label.clone();
         let play_trim_btn = play_trim_btn.clone();
         let timeline_overlay = timeline_overlay.clone();
         let request_preview_frame = request_preview_frame.clone();
-        let seek_gen = Rc::new(std::cell::Cell::new(0_u64));
+        let last_time_label = RefCell::new(String::new());
         scrub_scale.connect_value_changed(move |scale| {
             let ts = scale.value();
             let (dur, suppress) = {
@@ -1253,30 +1253,19 @@ fn build_ui(app: &adw::Application) {
                     .unwrap_or(0.0);
                 (dur, st.suppress_trim_sync)
             };
-            time_label.set_label(&format!(
+            let text = format!(
                 "{} / {}",
                 format_timestamp(ts, true),
                 format_timestamp(dur, false)
-            ));
+            );
+            if *last_time_label.borrow() != text {
+                time_label.set_label(&text);
+                *last_time_label.borrow_mut() = text;
+            }
             timeline_overlay.queue_draw();
             if !suppress {
                 stop_preview_playback(&state, &play_trim_btn);
                 request_preview_frame(ts);
-
-                let seq = seek_gen.get().wrapping_add(1);
-                seek_gen.set(seq);
-                let seek_gen_c = seek_gen.clone();
-                let state_c = state.clone();
-                glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                    if seek_gen_c.get() == seq {
-                        let st = state_c.borrow();
-                        if !st.is_playing_preview
-                            && let Some(ref mpv) = st.mpv_gl
-                        {
-                            mpv.seek(ts, true);
-                        }
-                    }
-                });
             }
         });
     }
