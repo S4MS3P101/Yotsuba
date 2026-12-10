@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk4 as gtk;
+use gtk4::{gdk, glib};
 use libadwaita as adw;
 
 use crate::mpv_player::MpvGlPlayer;
@@ -350,6 +351,59 @@ pub fn show_crop_dialog(
             refresh_estimates();
             crop_win.close();
         });
+    }
+
+    {
+        let ed_state = ed_state.clone();
+        let editor_area = editor_area.clone();
+        let update_ed_label = update_ed_label.clone();
+        let crop_win_c = crop_win.clone();
+        let key_ctrl = gtk::EventControllerKey::builder()
+            .propagation_phase(gtk::PropagationPhase::Capture)
+            .build();
+        key_ctrl.connect_key_pressed(move |_, key, _, state_mods| {
+            if key == gdk::Key::Escape {
+                crop_win_c.close();
+                return glib::Propagation::Stop;
+            }
+            let (dx_dir, dy_dir) = match key {
+                gdk::Key::Left => (-1.0, 0.0),
+                gdk::Key::Right => (1.0, 0.0),
+                gdk::Key::Up => (0.0, -1.0),
+                gdk::Key::Down => (0.0, 1.0),
+                _ => return glib::Propagation::Proceed,
+            };
+            if src_w == 0 || src_h == 0 {
+                return glib::Propagation::Proceed;
+            }
+            let step_px = if state_mods.contains(gdk::ModifierType::SHIFT_MASK) {
+                20.0
+            } else {
+                2.0
+            };
+            let dx = dx_dir * (step_px / src_w as f64);
+            let dy = dy_dir * (step_px / src_h as f64);
+            let moved = {
+                let mut ed = ed_state.borrow_mut();
+                let (ox0, oy0, ox1, oy1) = ed.norm;
+                let bw = ox1 - ox0;
+                let bh = oy1 - oy0;
+                if bw >= 0.998 && bh >= 0.998 {
+                    false
+                } else {
+                    let nx0 = (ox0 + dx).clamp(0.0, (1.0 - bw).max(0.0));
+                    let ny0 = (oy0 + dy).clamp(0.0, (1.0 - bh).max(0.0));
+                    ed.norm = (nx0, ny0, nx0 + bw, ny0 + bh);
+                    true
+                }
+            };
+            if moved {
+                editor_area.queue_draw();
+                update_ed_label();
+            }
+            glib::Propagation::Stop
+        });
+        crop_win.add_controller(key_ctrl);
     }
 
     let bottom_bar = gtk::Box::builder()
